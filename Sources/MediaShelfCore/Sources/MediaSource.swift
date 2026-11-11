@@ -38,9 +38,13 @@ public protocol MediaSource: Sendable {
     func readData(at relativePath: String, maxBytes: Int?) async throws -> Data
     /// Optional range read for video keyframes / large files. Default falls back to full read.
     func readData(at relativePath: String, offset: Int64, length: Int) async throws -> Data
+    /// Local filesystem URL when the source is a folder on this Mac. Remote sources return nil.
+    func localFileURL(at relativePath: String) async -> URL?
 }
 
 public extension MediaSource {
+    func localFileURL(at relativePath: String) async -> URL? { nil }
+
     func readData(at relativePath: String, offset: Int64, length: Int) async throws -> Data {
         let data = try await readData(at: relativePath, maxBytes: nil)
         let start = Int(offset)

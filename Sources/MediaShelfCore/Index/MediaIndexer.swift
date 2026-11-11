@@ -66,15 +66,15 @@ public actor MediaIndexer {
             guard kind != .unknown else { continue }
 
             keptPaths.insert(entry.path)
-            if let existing = await index.findAsset(sourceId: source.config.id, relativePath: entry.path) {
-                var updated = existing
-                updated.byteSize = entry.byteSize ?? existing.byteSize
-                updated.modifiedAt = entry.modifiedAt ?? existing.modifiedAt
-                updated.kind = kind
-                await index.upsertAsset(updated)
-                await ensureThumbPlaceholders(assetId: updated.id)
+            if var existing = await index.findAsset(sourceId: source.config.id, relativePath: entry.path) {
+                existing.byteSize = entry.byteSize ?? existing.byteSize
+                existing.modifiedAt = entry.modifiedAt ?? existing.modifiedAt
+                existing.kind = kind
+                await decorate(&existing, source: source)
+                await index.upsertAsset(existing)
+                await ensureThumbPlaceholders(assetId: existing.id)
             } else {
-                let asset = MediaAsset(
+                var asset = MediaAsset(
                     sourceId: source.config.id,
                     relativePath: entry.path,
                     displayName: entry.name,
@@ -82,10 +82,29 @@ public actor MediaIndexer {
                     byteSize: entry.byteSize ?? 0,
                     modifiedAt: entry.modifiedAt ?? Date()
                 )
+                await decorate(&asset, source: source)
                 await index.upsertAsset(asset)
                 await ensureThumbPlaceholders(assetId: asset.id)
                 progress.discoveredAssets += 1
             }
+        }
+    }
+
+    private func decorate(_ asset: inout MediaAsset, source: any MediaSource) async {
+        guard let url = await source.localFileURL(at: asset.relativePath) else { return }
+        switch asset.kind {
+        case .image:
+            guard let info = MediaImaging.probeImage(url: url) else { return }
+            asset.width = info.pixelWidth
+            asset.height = info.pixelHeight
+            asset.hdrKind = info.hdrKind
+            asset.colorPrimaries = info.colorPrimaries
+        case .video:
+            guard let info = await MediaImaging.probeVideo(url: url) else { return }
+            asset.hdrKind = info.hdrKind
+            asset.durationSeconds = info.durationSeconds
+        case .unknown:
+            break
         }
     }
 

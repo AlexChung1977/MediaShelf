@@ -20,6 +20,27 @@ public enum MediaKind: String, Codable, Sendable, CaseIterable {
     case unknown
 }
 
+public enum HDRKind: String, Codable, Sendable, Equatable {
+    case sdr
+    case gainMap
+    case isoGainMap
+    case hlg
+    case pq
+    case dolbyVision
+
+    public var usesExtendedRange: Bool {
+        self != .sdr
+    }
+}
+
+public enum ColorPrimaries: String, Codable, Sendable, Equatable {
+    case srgb
+    case displayP3
+    case adobeRGB
+    case rec2020
+    case unknown
+}
+
 public enum ThumbVariant: String, Codable, Sendable, CaseIterable {
     case tiny
     case grid
@@ -83,6 +104,8 @@ public struct MediaAsset: Identifiable, Codable, Sendable, Equatable {
     public var width: Int?
     public var height: Int?
     public var durationSeconds: Double?
+    public var hdrKind: HDRKind?
+    public var colorPrimaries: ColorPrimaries?
 
     public init(
         id: UUID = UUID(),
@@ -94,7 +117,9 @@ public struct MediaAsset: Identifiable, Codable, Sendable, Equatable {
         modifiedAt: Date,
         width: Int? = nil,
         height: Int? = nil,
-        durationSeconds: Double? = nil
+        durationSeconds: Double? = nil,
+        hdrKind: HDRKind? = nil,
+        colorPrimaries: ColorPrimaries? = nil
     ) {
         self.id = id
         self.sourceId = sourceId
@@ -106,6 +131,20 @@ public struct MediaAsset: Identifiable, Codable, Sendable, Equatable {
         self.width = width
         self.height = height
         self.durationSeconds = durationSeconds
+        self.hdrKind = hdrKind
+        self.colorPrimaries = colorPrimaries
+    }
+}
+
+public struct FavoriteCategory: Identifiable, Codable, Sendable, Equatable {
+    public var id: UUID
+    public var name: String
+    public var assetIDs: [UUID]
+
+    public init(id: UUID = UUID(), name: String, assetIDs: [UUID] = []) {
+        self.id = id
+        self.name = name
+        self.assetIDs = assetIDs
     }
 }
 

@@ -1,5 +1,9 @@
 import SwiftUI
+import UniformTypeIdentifiers
 import MediaShelfCore
+#if os(macOS)
+import AppKit
+#endif
 
 struct AddSourceView: View {
     @EnvironmentObject private var model: AppModel
@@ -10,6 +14,7 @@ struct AddSourceView: View {
     @State private var rootURI = "smb://nas.local/media"
     @State private var username = ""
     @State private var password = ""
+    @State private var pickingFolder = false
 
     var body: some View {
         NavigationStack {
@@ -27,14 +32,28 @@ struct AddSourceView: View {
                 }
 
                 Section("連線") {
-                    TextField(uriPlaceholder, text: $rootURI)
-                        #if os(iOS)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-                        #endif
-                        #if os(macOS)
-                        .font(.body.monospaced())
-                        #endif
+                    if kind == .localFolder {
+                        Button {
+                            pickLocalFolder()
+                        } label: {
+                            Label(rootURI.isEmpty ? "選擇資料夾" : "更換資料夾", systemImage: "folder")
+                        }
+                        if rootURI.isEmpty == false {
+                            Text(rootURI)
+                                .font(.caption.monospaced())
+                                .foregroundStyle(.secondary)
+                                .textSelection(.enabled)
+                        }
+                    } else {
+                        TextField(uriPlaceholder, text: $rootURI)
+                            #if os(iOS)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                            #endif
+                            #if os(macOS)
+                            .font(.body.monospaced())
+                            #endif
+                    }
                     if kind != .localFolder {
                         TextField("帳號", text: $username)
                             #if os(iOS)
@@ -71,6 +90,16 @@ struct AddSourceView: View {
                     .disabled(rootURI.isEmpty)
                 }
             }
+            .fileImporter(
+                isPresented: $pickingFolder,
+                allowedContentTypes: [.folder],
+                allowsMultipleSelection: false
+            ) { result in
+                if case .success(let urls) = result, let url = urls.first {
+                    _ = url.startAccessingSecurityScopedResource()
+                    applyFolder(url)
+                }
+            }
             .onChange(of: kind) { _, newValue in
                 switch newValue {
                 case .smb:
@@ -94,6 +123,33 @@ struct AddSourceView: View {
         #endif
     }
 
+    private func pickLocalFolder() {
+        #if os(macOS)
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = false
+        panel.canChooseDirectories = true
+        panel.allowsMultipleSelection = false
+        panel.canCreateDirectories = false
+        panel.prompt = "選擇"
+        panel.message = "選擇要瀏覽的相片與影片資料夾"
+        panel.begin { response in
+            guard response == .OK, let url = panel.url else { return }
+            Task { @MainActor in
+                applyFolder(url)
+            }
+        }
+        #else
+        pickingFolder = true
+        #endif
+    }
+
+    private func applyFolder(_ url: URL) {
+        rootURI = url.path
+        if name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            name = url.lastPathComponent
+        }
+    }
+
     private var uriPlaceholder: String {
         switch kind {
         case .localFolder: return "本機路徑，例如 /Users/me/Pictures"
@@ -113,7 +169,7 @@ struct AddSourceView: View {
     private var helpText: String {
         switch kind {
         case .localFolder:
-            return "直接掃描本機磁碟上的圖片與影片。"
+            return "選擇要掃描的資料夾。新增後再按「連線」與「掃描」。"
         case .smb:
             return "家用區網建議使用 SMB。初版內建模擬 transport，接上 AMSMB2 後即可打真 NAS。"
         case .webdav:

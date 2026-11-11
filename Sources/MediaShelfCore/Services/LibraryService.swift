@@ -93,6 +93,9 @@ public actor LibraryService {
         if let config = await index.source(id: id), let account = config.credentialAccount {
             try? credentials.deletePassword(account: account)
         }
+        for path in await index.thumbFilePaths(sourceId: id) {
+            try? FileManager.default.removeItem(atPath: path)
+        }
         await index.deleteSource(id: id)
         try await index.save()
     }
@@ -114,9 +117,7 @@ public actor LibraryService {
             try await source.connect()
         }
         let progress = try await indexer.scan(source: source, recursive: recursive)
-        await thumbnails.processQueue(sourceProvider: { [weak self] id in
-            await self?.liveSources[id]
-        })
+        await processThumbnails()
         return progress
     }
 
@@ -131,17 +132,155 @@ public actor LibraryService {
         return try await source.listDirectory(at: path)
     }
 
-    public func processThumbnails(limit: Int = 40) async {
-        await thumbnails.processQueue(
-            sourceProvider: { [weak self] id in
-                await self?.liveSources[id]
-            },
-            limit: limit
-        )
+    public func processThumbnails(limit: Int = 24) async {
+        let provider: @Sendable (UUID) async -> (any MediaSource)? = { [weak self] id in
+            await self?.liveSources[id]
+        }
+        await thumbnails.requeueUnusableVideoPosters(sourceProvider: provider)
+        var spins = 0
+        while spins < 500 {
+            let pending = await index.pendingThumbs(limit: 1, variants: [.grid])
+            if pending.isEmpty { break }
+            await thumbnails.processQueue(sourceProvider: provider, limit: limit, variants: [.grid])
+            spins += 1
+        }
+    }
+
+    public func favoriteIDs() async -> [UUID] {
+        await index.favoriteIDs()
+    }
+
+    public func favoriteCategories() async -> [FavoriteCategory] {
+        await index.allFavoriteCategories()
+    }
+
+    public func favoriteAssets(categoryId: UUID? = nil) async -> [MediaAsset] {
+        let ids: [UUID]
+        if let categoryId {
+            ids = await index.categoryAssetIDs(categoryId)
+        } else {
+            ids = await index.favoriteIDs()
+        }
+        var items: [MediaAsset] = []
+        for id in ids {
+            if let asset = await index.asset(id: id) {
+                items.append(asset)
+            }
+        }
+        return items
+    }
+
+    @discardableResult
+    public func toggleFavorite(assetId: UUID, categoryId: UUID? = nil) async throws -> Bool {
+        let isFavorite = await index.toggleFavorite(assetId: assetId, categoryId: categoryId)
+        try await index.save()
+        return isFavorite
+    }
+
+    @discardableResult
+    public func setFavoriteMembership(assetId: UUID, categoryId: UUID, included: Bool) async throws -> Bool {
+        let isFavorite = await index.setMembership(assetId: assetId, categoryId: categoryId, included: included)
+        try await index.save()
+        return isFavorite
+    }
+
+    @discardableResult
+    public func addFavoriteCategory(name: String) async throws -> FavoriteCategory? {
+        guard let category = await index.addCategory(name: name) else { return nil }
+        try await index.save()
+        return category
+    }
+
+    public func renameFavoriteCategory(id: UUID, name: String) async throws {
+        await index.renameCategory(id: id, name: name)
+        try await index.save()
+    }
+
+    public func deleteFavoriteCategory(id: UUID) async throws {
+        await index.deleteCategory(id: id)
+        try await index.save()
     }
 
     public func thumbPath(assetId: UUID, variant: ThumbVariant) async -> String? {
         await thumbnails.thumbURL(assetId: assetId, variant: variant)?.path
+    }
+
+    public func contents(of asset: MediaAsset, maxBytes: Int? = nil) async throws -> Data {
+        guard let source = liveSources[asset.sourceId] else {
+            throw MediaShelfError.notConnected
+        }
+        let state = await source.connectionState
+        if state != .online && state != .degraded {
+            try await source.connect()
+        }
+        return try await source.readData(at: asset.relativePath, maxBytes: maxBytes)
+    }
+
+    /// Registers one file already on disk. Reuses a local folder that contains it, otherwise adds that folder as a source and indexes only this file.
+    public func adoptFile(at url: URL) async throws -> MediaAsset {
+        let file = url.standardizedFileURL
+        var isDirectory: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: file.path, isDirectory: &isDirectory), isDirectory.boolValue == false else {
+            throw MediaShelfError.notFound(file.path)
+        }
+        let kind = MediaKindDetector.detect(fileName: file.lastPathComponent)
+        guard kind == .image || kind == .video else {
+            throw MediaShelfError.unsupported(file.lastPathComponent)
+        }
+
+        let parent = file.deletingLastPathComponent().standardizedFileURL
+        let locals = await index.allSources().filter { $0.kind == .localFolder }
+        let match = locals
+            .map { source in (source, URL(fileURLWithPath: source.rootURI).standardizedFileURL) }
+            .filter { _, root in
+                parent.path == root.path || parent.path.hasPrefix(root.path + "/")
+            }
+            .max { $0.1.path.count < $1.1.path.count }
+
+        let config: MediaSourceConfig
+        let relative: String
+        if let match {
+            config = match.0
+            relative = String(file.path.dropFirst(match.1.path.count + 1))
+        } else {
+            let folderName = parent.lastPathComponent.isEmpty ? "檔案" : parent.lastPathComponent
+            config = try await addSource(name: folderName, kind: .localFolder, rootURI: parent.path)
+            relative = file.lastPathComponent
+        }
+
+        try? await connect(sourceId: config.id)
+        if let existing = await index.findAsset(sourceId: config.id, relativePath: relative) {
+            return existing
+        }
+
+        let attrs = try? FileManager.default.attributesOfItem(atPath: file.path)
+        var asset = MediaAsset(
+            sourceId: config.id,
+            relativePath: relative,
+            displayName: file.lastPathComponent,
+            kind: kind,
+            byteSize: (attrs?[.size] as? NSNumber)?.int64Value ?? 0,
+            modifiedAt: attrs?[.modificationDate] as? Date ?? Date()
+        )
+        if kind == .image, let info = MediaImaging.probeImage(url: file) {
+            asset.width = info.pixelWidth
+            asset.height = info.pixelHeight
+            asset.hdrKind = info.hdrKind
+            asset.colorPrimaries = info.colorPrimaries
+        } else if kind == .video, let info = await MediaImaging.probeVideo(url: file) {
+            asset.hdrKind = info.hdrKind
+            asset.durationSeconds = info.durationSeconds
+        }
+        await index.upsertAsset(asset)
+        await thumbnails.enqueueVisible(assetIds: [asset.id])
+        try await index.save()
+        await processThumbnails()
+        return asset
+    }
+
+    public func localFileURL(for asset: MediaAsset) async -> URL? {
+        guard let source = liveSources[asset.sourceId] else { return nil }
+        return await source.localFileURL(at: asset.relativePath)
     }
 
     /// Seeds a demo SMB LAN source + optional local folder for first-run UX.

@@ -54,6 +54,12 @@ public actor LocalFolderSource: MediaSource {
         }
     }
 
+    public func localFileURL(at relativePath: String) async -> URL? {
+        let url = resolve(relativePath)
+        guard FileManager.default.fileExists(atPath: url.path) else { return nil }
+        return url
+    }
+
     public func readData(at relativePath: String, maxBytes: Int?) async throws -> Data {
         try ensureOnline()
         let url = resolve(relativePath)

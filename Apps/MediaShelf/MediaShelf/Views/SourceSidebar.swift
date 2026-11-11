@@ -6,9 +6,48 @@ struct SourceSidebar: View {
 
     var body: some View {
         List(selection: Binding(
-            get: { model.selectedSourceId },
+            get: { model.showingFavorites ? nil : model.selectedSourceId },
             set: { id in Task { await model.selectSource(id) } }
         )) {
+            Section {
+                favoriteRow(
+                    title: "全部",
+                    systemImage: "heart",
+                    count: model.favoriteIDs.count,
+                    selected: model.showingFavorites && model.selectedFavoriteCategoryId == nil
+                ) {
+                    Task { await model.showFavorites() }
+                }
+                ForEach(model.favoriteCategories) { category in
+                    favoriteRow(
+                        title: category.name,
+                        systemImage: "folder",
+                        count: category.assetIDs.count,
+                        selected: model.showingFavorites && model.selectedFavoriteCategoryId == category.id
+                    ) {
+                        Task { await model.showFavorites(categoryId: category.id) }
+                    }
+                    .contextMenu {
+                        Button("重新命名") { model.beginRenameCategory(category) }
+                        Button("刪除分類", role: .destructive) {
+                            model.categoryPendingDeletion = category
+                        }
+                    }
+                }
+            } header: {
+                HStack {
+                    Text("我的最愛")
+                    Spacer()
+                    Button {
+                        model.beginCreateCategory()
+                    } label: {
+                        Image(systemName: "plus")
+                            .frame(width: 36, height: 24)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("新增分類")
+                }
+            }
             Section("來源") {
                 ForEach(model.snapshot.sources) { source in
                     HStack {
@@ -25,14 +64,56 @@ struct SourceSidebar: View {
                             .frame(width: 8, height: 8)
                     }
                     .tag(Optional(source.id))
+                    .contextMenu {
+                        Button("移除", role: .destructive) {
+                            model.sourcePendingRemoval = source.id
+                        }
+                    }
+                    .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+                        Button("移除", role: .destructive) {
+                            model.sourcePendingRemoval = source.id
+                        }
+                    }
                 }
             }
         }
+        .modifier(SourceSwipeContainer())
         .navigationTitle("MediaShelf")
-        #if os(macOS)
-        .frame(minWidth: 200)
-        #endif
     }
+
+    private func favoriteRow(
+        title: String,
+        systemImage: String,
+        count: Int,
+        selected: Bool,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            HStack(spacing: 8) {
+                Image(systemName: selected ? "\(systemImage).fill" : systemImage)
+                Text(title)
+                    .lineLimit(1)
+                Spacer()
+                Text("\(count)")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            .frame(maxWidth: .infinity, minHeight: 36)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .listRowBackground(selected ? Color.accentColor.opacity(0.18) : Color.clear)
+    }
+
+private struct SourceSwipeContainer: ViewModifier {
+    func body(content: Content) -> some View {
+        if #available(iOS 27, macOS 27, *) {
+            content.swipeActionsContainer()
+        } else {
+            content
+        }
+    }
+}
 
     private func icon(for kind: SourceKind) -> String {
         switch kind {

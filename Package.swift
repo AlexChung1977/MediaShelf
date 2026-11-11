@@ -9,12 +9,18 @@ let package = Package(
     ],
     products: [
         .library(name: "MediaShelfCore", targets: ["MediaShelfCore"]),
+        .executable(name: "MediaShelf", targets: ["MediaShelfApp"]),
         .executable(name: "mediashelf-cli", targets: ["MediaShelfCLI"]),
     ],
     targets: [
         .target(
             name: "MediaShelfCore",
             path: "Sources/MediaShelfCore"
+        ),
+        .executableTarget(
+            name: "MediaShelfApp",
+            dependencies: ["MediaShelfCore"],
+            path: "Apps/MediaShelf/MediaShelf"
         ),
         .executableTarget(
             name: "MediaShelfCLI",

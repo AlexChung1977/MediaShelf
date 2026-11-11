@@ -1,3 +1,6 @@
+import CoreGraphics
+import ImageIO
+import UniformTypeIdentifiers
 import XCTest
 @testable import MediaShelfCore
 
@@ -65,6 +68,104 @@ final class MediaShelfCoreTests: XCTestCase {
         XCTAssertEqual(progress.discoveredAssets, 1)
         let assets = await library.snapshot(sourceId: source.id).assets
         XCTAssertEqual(assets.first?.displayName, "shot.jpg")
+
+        try await library.removeSource(id: source.id)
+        let remaining = await library.snapshot().sources
+        XCTAssertFalse(remaining.contains { $0.id == source.id })
+        let leftover = await library.snapshot(sourceId: source.id).assets
+        XCTAssertTrue(leftover.isEmpty)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: imageURL.path))
+    }
+
+    func testFavoritesPersistAndIgnoreLegacyIndex() async throws {
+        let folder = FileManager.default.temporaryDirectory
+            .appendingPathComponent("mediashelf-fav-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        try Data([0xFF, 0xD8, 0xFF, 0xD9]).write(to: folder.appendingPathComponent("shot.jpg"))
+
+        let support = FileManager.default.temporaryDirectory
+            .appendingPathComponent("mediashelf-fav-idx-\(UUID().uuidString)", isDirectory: true)
+        let legacy = """
+        {"sources":[],"assets":[],"thumbs":[]}
+        """
+        try FileManager.default.createDirectory(at: support, withIntermediateDirectories: true)
+        try Data(legacy.utf8).write(to: support.appendingPathComponent("index.json"))
+
+        let library = LibraryService(supportDirectory: support)
+        try await library.bootstrap()
+        let loaded = await library.favoriteAssets()
+        XCTAssertTrue(loaded.isEmpty)
+
+        let source = try await library.addSource(name: "Fav", kind: .localFolder, rootURI: folder.path)
+        try await library.connect(sourceId: source.id)
+        _ = try await library.scan(sourceId: source.id)
+        let asset = await library.snapshot(sourceId: source.id).assets[0]
+        let added = try await library.toggleFavorite(assetId: asset.id)
+        XCTAssertTrue(added)
+
+        let reloaded = LibraryService(supportDirectory: support)
+        try await reloaded.bootstrap()
+        let favorites = await reloaded.favoriteAssets()
+        XCTAssertEqual(favorites.map(\.id), [asset.id])
+        let removed = try await reloaded.toggleFavorite(assetId: asset.id)
+        XCTAssertFalse(removed)
+        let empty = await reloaded.favoriteAssets()
+        XCTAssertTrue(empty.isEmpty)
+    }
+
+    func testFavoriteCategoriesKeepSharedItems() async throws {
+        let folder = FileManager.default.temporaryDirectory
+            .appendingPathComponent("mediashelf-cat-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let shot = folder.appendingPathComponent("shot.jpg")
+        try Data([0xFF, 0xD8, 0xFF, 0xD9]).write(to: shot)
+
+        let support = FileManager.default.temporaryDirectory
+            .appendingPathComponent("mediashelf-cat-idx-\(UUID().uuidString)", isDirectory: true)
+        let library = LibraryService(supportDirectory: support)
+        try await library.bootstrap()
+        let asset = try await library.adoptFile(at: shot)
+        let travel = try await library.addFavoriteCategory(name: "旅行")
+        let family = try await library.addFavoriteCategory(name: "家人")
+        let travelCategory = try XCTUnwrap(travel)
+        let familyCategory = try XCTUnwrap(family)
+        let travelId = travelCategory.id
+        let familyId = familyCategory.id
+        _ = try await library.setFavoriteMembership(assetId: asset.id, categoryId: travelId, included: true)
+        _ = try await library.setFavoriteMembership(assetId: asset.id, categoryId: familyId, included: true)
+
+        let inTravel = await library.favoriteAssets(categoryId: travelId)
+        XCTAssertEqual(inTravel.map(\.id), [asset.id])
+        try await library.deleteFavoriteCategory(id: familyId)
+        let stillTravel = await library.favoriteAssets(categoryId: travelId)
+        XCTAssertEqual(stillTravel.map(\.id), [asset.id])
+        let names = await library.favoriteCategories().map(\.name)
+        XCTAssertFalse(names.contains("未分類"))
+
+        try await library.deleteFavoriteCategory(id: travelId)
+        let inbox = await library.favoriteCategories().first { $0.name == "未分類" }
+        XCTAssertEqual(inbox?.assetIDs, [asset.id])
+        let all = await library.favoriteAssets()
+        XCTAssertEqual(all.map(\.id), [asset.id])
+    }
+
+    func testAdoptFileIndexesOnlyThatFile() async throws {
+        let folder = FileManager.default.temporaryDirectory
+            .appendingPathComponent("mediashelf-adopt-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let shot = folder.appendingPathComponent("shot.jpg")
+        try Data([0xFF, 0xD8, 0xFF, 0xD9]).write(to: shot)
+        try Data([0xFF, 0xD8, 0xFF, 0xD9]).write(to: folder.appendingPathComponent("other.jpg"))
+
+        let support = FileManager.default.temporaryDirectory
+            .appendingPathComponent("mediashelf-adopt-idx-\(UUID().uuidString)", isDirectory: true)
+        let library = LibraryService(supportDirectory: support)
+        try await library.bootstrap()
+        let asset = try await library.adoptFile(at: shot)
+        let names = await library.snapshot(sourceId: asset.sourceId).assets.map(\.displayName)
+        XCTAssertEqual(names, ["shot.jpg"])
+        let again = try await library.adoptFile(at: shot)
+        XCTAssertEqual(again.id, asset.id)
     }
 
     func testWebDAVXMLParser() {
@@ -97,5 +198,99 @@ final class MediaShelfCoreTests: XCTestCase {
         XCTAssertEqual(entries[0].name, "a.jpg")
         XCTAssertEqual(entries[0].isDirectory, false)
         XCTAssertEqual(entries[0].byteSize, 1234)
+    }
+
+    func testStillProbeAndSDRThumbnail() throws {
+        let png = makeSolidPNG(width: 12, height: 8)
+        let info = try XCTUnwrap(MediaImaging.probeImage(data: png))
+        XCTAssertEqual(info.pixelWidth, 12)
+        XCTAssertEqual(info.pixelHeight, 8)
+        XCTAssertEqual(info.hdrKind, .sdr)
+
+        let jpeg = try XCTUnwrap(MediaImaging.thumbnailJPEG(from: png, maxEdge: 6))
+        XCTAssertEqual(Array(jpeg.prefix(2)), [0xFF, 0xD8])
+        let thumb = try XCTUnwrap(MediaImaging.probeImage(data: jpeg))
+        XCTAssertLessThanOrEqual(max(thumb.pixelWidth, thumb.pixelHeight), 6)
+    }
+
+    func testLocalScanRecordsImageSize() async throws {
+        let folder = FileManager.default.temporaryDirectory
+            .appendingPathComponent("mediashelf-png-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let png = makeSolidPNG(width: 16, height: 10)
+        try png.write(to: folder.appendingPathComponent("frame.png"))
+
+        let support = FileManager.default.temporaryDirectory
+            .appendingPathComponent("mediashelf-png-idx-\(UUID().uuidString)", isDirectory: true)
+        let library = LibraryService(supportDirectory: support)
+        try await library.bootstrap()
+        let source = try await library.addSource(name: "PNG", kind: .localFolder, rootURI: folder.path)
+        try await library.connect(sourceId: source.id)
+        _ = try await library.scan(sourceId: source.id)
+        let assets = await library.snapshot(sourceId: source.id).assets
+        let asset = try XCTUnwrap(assets.first)
+        XCTAssertEqual(asset.width, 16)
+        XCTAssertEqual(asset.height, 10)
+        XCTAssertEqual(asset.hdrKind, .sdr)
+
+        let thumbPath = await library.thumbPath(assetId: asset.id, variant: .grid)
+        let thumb = try XCTUnwrap(thumbPath)
+        XCTAssertTrue(thumb.hasSuffix(".jpg"))
+    }
+
+    func testPhotoGesturesPageZoomAndDismiss() {
+        var state = PhotoGestureState()
+        XCTAssertEqual(state.pinchChanged(magnification: 2, anchor: .zero, in: .zero), nil)
+        state.pinchEnded()
+        XCTAssertEqual(state.scale, 2, accuracy: 0.001)
+
+        var zoomed = PhotoGestureState()
+        _ = zoomed.pinchChanged(magnification: 8, anchor: .zero, in: .zero)
+        XCTAssertEqual(zoomed.scale, PhotoGestureState.maximumScale, accuracy: 0.001)
+
+        var tap = PhotoGestureState()
+        XCTAssertEqual(tap.doubleTap(at: CGPoint(x: 10, y: 10), in: CGSize(width: 100, height: 100)), .zoom)
+        XCTAssertEqual(tap.scale, PhotoGestureState.doubleTapScale, accuracy: 0.001)
+        _ = tap.doubleTap(at: .zero, in: .zero)
+        XCTAssertEqual(tap.scale, 1, accuracy: 0.001)
+
+        var paging = PhotoGestureState()
+        paging.dragChanged(translation: CGSize(width: -120, height: 4))
+        XCTAssertEqual(paging.dragEnded(translation: CGSize(width: -120, height: 4), velocity: .zero), .page(1))
+
+        var dismissing = PhotoGestureState()
+        dismissing.dragChanged(translation: CGSize(width: 2, height: 160))
+        XCTAssertEqual(dismissing.dragEnded(translation: CGSize(width: 2, height: 160), velocity: .zero), .dismiss)
+
+        var tilt = PhotoGestureState()
+        tilt.rotateChanged(degrees: 12)
+        XCTAssertEqual(tilt.rotationDegrees, 12)
+        tilt.rotateEnded()
+        XCTAssertEqual(tilt.rotationDegrees, 0)
+
+        XCTAssertEqual(PhotoGestureState.skipSeconds(atX: 10, width: 300), -10)
+        XCTAssertEqual(PhotoGestureState.skipSeconds(atX: 280, width: 300), 10)
+        XCTAssertNil(PhotoGestureState.skipSeconds(atX: 150, width: 300))
+    }
+
+    private func makeSolidPNG(width: Int, height: Int) -> Data {
+        let space = CGColorSpace(name: CGColorSpace.sRGB)!
+        let context = CGContext(
+            data: nil,
+            width: width,
+            height: height,
+            bitsPerComponent: 8,
+            bytesPerRow: 0,
+            space: space,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        )!
+        context.setFillColor(CGColor(srgbRed: 0.1, green: 0.4, blue: 0.9, alpha: 1))
+        context.fill(CGRect(x: 0, y: 0, width: width, height: height))
+        let image = context.makeImage()!
+        let data = NSMutableData()
+        let destination = CGImageDestinationCreateWithData(data, UTType.png.identifier as CFString, 1, nil)!
+        CGImageDestinationAddImage(destination, image, nil)
+        CGImageDestinationFinalize(destination)
+        return data as Data
     }
 }
