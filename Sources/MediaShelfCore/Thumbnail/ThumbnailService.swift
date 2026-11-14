@@ -68,41 +68,79 @@ public actor ThumbnailService {
         }
     }
 
+    @discardableResult
     public func processQueue(
         sourceProvider: @escaping @Sendable (UUID) async -> (any MediaSource)?,
         limit: Int = 20,
-        variants: Set<ThumbVariant>? = nil
-    ) async {
-        guard isRunning == false else { return }
+        variants: Set<ThumbVariant>? = nil,
+        videosOnly: Bool = false,
+        priorityAssetIDs: Set<UUID> = []
+    ) async -> Int {
+        guard isRunning == false else { return 0 }
         isRunning = true
         defer { isRunning = false }
 
         try? FileManager.default.createDirectory(at: cacheDirectory, withIntermediateDirectories: true)
-        let pending = await index.pendingThumbs(limit: limit, variants: variants)
+        let pending = await index.pendingThumbs(
+            limit: limit,
+            variants: variants,
+            videosOnly: videosOnly,
+            priorityAssetIDs: priorityAssetIDs
+        )
+        guard pending.isEmpty == false else { return 0 }
 
+        var jobs: [ThumbWork] = []
+        var updated = 0
         for thumb in pending {
-            guard let asset = await index.asset(id: thumb.assetId) else { continue }
-            guard let source = await sourceProvider(asset.sourceId) else { continue }
-            do {
-                let generated = try await renderThumb(asset: asset, variant: thumb.variant, source: source)
-                let ext = generated.starts(with: Data([0xFF, 0xD8])) ? "jpg" : "thumb"
-                let fileName = "\(asset.id.uuidString)_\(thumb.variant.rawValue).\(ext)"
-                let fileURL = cacheDirectory.appendingPathComponent(fileName)
-                try generated.write(to: fileURL, options: .atomic)
+            guard let asset = await index.asset(id: thumb.assetId) else {
+                updated += await mark(thumb, status: .failed, filePath: nil)
+                continue
+            }
+            guard let source = await sourceProvider(asset.sourceId) else {
+                updated += await mark(thumb, status: .failed, filePath: nil)
+                continue
+            }
+            let localURL = await source.localFileURL(at: asset.relativePath)
+            var inline: Data?
+            if localURL == nil {
+                inline = try? await source.readData(at: asset.relativePath, maxBytes: 1_500_000)
+            }
+            jobs.append(ThumbWork(record: thumb, asset: asset, localURL: localURL, inlineData: inline))
+        }
 
-                var ready = thumb
-                ready.status = .ready
-                ready.filePath = fileURL.path
-                ready.updatedAt = Date()
-                await index.upsertThumb(ready)
-            } catch {
-                var failed = thumb
-                failed.status = .failed
-                failed.updatedAt = Date()
-                await index.upsertThumb(failed)
+        let rendered = await Self.render(jobs, videosOnly: videosOnly, generator: generator)
+        for (job, data) in zip(jobs, rendered) {
+            if let data {
+                do {
+                    let path = try write(data, assetID: job.asset.id, variant: job.record.variant)
+                    updated += await mark(job.record, status: .ready, filePath: path)
+                } catch {
+                    updated += await mark(job.record, status: .failed, filePath: nil)
+                }
+            } else {
+                updated += await mark(job.record, status: .failed, filePath: nil)
             }
         }
-        try? await index.save()
+        if updated > 0 {
+            try? await index.save()
+        }
+        return updated
+    }
+
+    private func mark(_ record: ThumbRecord, status: ThumbStatus, filePath: String?) async -> Int {
+        var next = record
+        next.status = status
+        next.filePath = filePath
+        next.updatedAt = Date()
+        await index.upsertThumb(next)
+        return 1
+    }
+
+    private func write(_ data: Data, assetID: UUID, variant: ThumbVariant) throws -> String {
+        let ext = data.starts(with: Data([0xFF, 0xD8])) ? "jpg" : "thumb"
+        let fileURL = cacheDirectory.appendingPathComponent("\(assetID.uuidString)_\(variant.rawValue).\(ext)")
+        try data.write(to: fileURL, options: .atomic)
+        return fileURL.path
     }
 
     private func posterFileIsJPEG(_ record: ThumbRecord) -> Bool {
@@ -111,24 +149,109 @@ public actor ThumbnailService {
         return FileManager.default.fileExists(atPath: path)
     }
 
-    private func renderThumb(asset: MediaAsset, variant: ThumbVariant, source: any MediaSource) async throws -> Data {
-        if let url = await source.localFileURL(at: asset.relativePath) {
-            if asset.kind == .image, let jpeg = MediaImaging.thumbnailJPEG(from: url, maxEdge: variant.maxEdge) {
-                return jpeg
+    private static func render(
+        _ jobs: [ThumbWork],
+        videosOnly: Bool,
+        generator: any ThumbnailGenerator
+    ) async -> [Data?] {
+        let decoded = videosOnly ? await renderVideos(jobs) : await decodeImages(jobs)
+        var results: [Data?] = []
+        results.reserveCapacity(jobs.count)
+        for (job, jpeg) in zip(jobs, decoded) {
+            if let jpeg {
+                results.append(jpeg)
+                continue
             }
-            if asset.kind == .video {
-                if let poster = await MediaImaging.videoPosterJPEG(url: url, maxEdge: variant.maxEdge) {
-                    return poster
+            let seed = fallbackBytes(for: job)
+            results.append(try? await generator.generate(from: seed, kind: job.asset.kind, variant: job.record.variant))
+        }
+        return results
+    }
+
+    private static func renderVideos(_ jobs: [ThumbWork]) async -> [Data?] {
+        let count = jobs.count
+        let box = ResultBox(count: count)
+        await withTaskGroup(of: (Int, Data?).self) { group in
+            var next = 0
+            let width = min(2, count)
+            func enqueue() {
+                guard next < count else { return }
+                let index = next
+                let job = jobs[index]
+                next += 1
+                group.addTask {
+                    guard let url = job.localURL else { return (index, nil) }
+                    let poster = await MediaImaging.videoPosterJPEG(url: url, maxEdge: job.record.variant.maxEdge)
+                    return (index, poster)
                 }
-                throw MediaShelfError.io("無法產生影片縮圖")
+            }
+            for _ in 0..<width { enqueue() }
+            for await (index, data) in group {
+                box.set(data, at: index)
+                enqueue()
             }
         }
-        let maxRead = variant == .preview ? 4_000_000 : 1_500_000
-        let data = try await source.readData(at: asset.relativePath, maxBytes: maxRead)
-        if asset.kind == .image, let jpeg = MediaImaging.thumbnailJPEG(from: data, maxEdge: variant.maxEdge) {
-            return jpeg
+        return (0..<count).map { box.get($0) }
+    }
+
+    private static func decodeImages(_ jobs: [ThumbWork]) async -> [Data?] {
+        let count = jobs.count
+        guard count > 0 else { return [] }
+        let box = ResultBox(count: count)
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            DispatchQueue.global(qos: .userInitiated).async {
+                DispatchQueue.concurrentPerform(iterations: count) { index in
+                    let job = jobs[index]
+                    let edge = job.record.variant.maxEdge
+                    let jpeg: Data?
+                    if let url = job.localURL {
+                        jpeg = MediaImaging.thumbnailJPEG(from: url, maxEdge: edge)
+                    } else if let data = job.inlineData {
+                        jpeg = MediaImaging.thumbnailJPEG(from: data, maxEdge: edge)
+                    } else {
+                        jpeg = nil
+                    }
+                    box.set(jpeg, at: index)
+                }
+                continuation.resume()
+            }
         }
-        return try await generator.generate(from: data, kind: asset.kind, variant: variant)
+        return (0..<count).map { box.get($0) }
+    }
+
+    private static func fallbackBytes(for job: ThumbWork) -> Data {
+        if let inline = job.inlineData { return Data(inline.prefix(64)) }
+        guard let url = job.localURL, let handle = try? FileHandle(forReadingFrom: url) else { return Data() }
+        defer { try? handle.close() }
+        return (try? handle.read(upToCount: 64)) ?? Data()
+    }
+
+    private struct ThumbWork: Sendable {
+        var record: ThumbRecord
+        var asset: MediaAsset
+        var localURL: URL?
+        var inlineData: Data?
+    }
+
+    private final class ResultBox: @unchecked Sendable {
+        private var values: [Data?]
+        private let lock = NSLock()
+
+        init(count: Int) {
+            values = Array(repeating: nil, count: count)
+        }
+
+        func set(_ data: Data?, at index: Int) {
+            lock.lock()
+            values[index] = data
+            lock.unlock()
+        }
+
+        func get(_ index: Int) -> Data? {
+            lock.lock()
+            defer { lock.unlock() }
+            return values[index]
+        }
     }
 
     public func thumbURL(assetId: UUID, variant: ThumbVariant) async -> URL? {

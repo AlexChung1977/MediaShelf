@@ -268,11 +268,22 @@ public actor MediaIndexStore {
         thumbs.values.first { $0.assetId == assetId && $0.variant == variant }
     }
 
-    public func pendingThumbs(limit: Int = 50, variants: Set<ThumbVariant>? = nil) -> [ThumbRecord] {
+    public func pendingThumbs(
+        limit: Int = 50,
+        variants: Set<ThumbVariant>? = nil,
+        videosOnly: Bool? = nil,
+        priorityAssetIDs: Set<UUID> = []
+    ) -> [ThumbRecord] {
         Array(
             thumbs.values
                 .filter { record in
-                    record.status == .pending && (variants == nil || variants?.contains(record.variant) == true)
+                    guard record.status == .pending else { return false }
+                    if let variants, variants.contains(record.variant) == false { return false }
+                    if let videosOnly {
+                        let isVideo = assets[record.assetId]?.kind == .video
+                        if isVideo != videosOnly { return false }
+                    }
+                    return true
                 }
                 .sorted { lhs, rhs in
                     func rank(_ variant: ThumbVariant) -> Int {
@@ -282,6 +293,9 @@ public actor MediaIndexStore {
                         case .preview: return 2
                         }
                     }
+                    let leftPriority = priorityAssetIDs.contains(lhs.assetId) ? 0 : 1
+                    let rightPriority = priorityAssetIDs.contains(rhs.assetId) ? 0 : 1
+                    if leftPriority != rightPriority { return leftPriority < rightPriority }
                     if rank(lhs.variant) != rank(rhs.variant) {
                         return rank(lhs.variant) < rank(rhs.variant)
                     }

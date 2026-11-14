@@ -8,6 +8,8 @@
 	<string>MediaShelf</string>
 	<key>CFBundleExecutable</key>
 	<string>MediaShelf</string>
+	<key>CFBundleIconFile</key>
+	<string>AppIcon</string>
 	<key>CFBundleIdentifier</key>
 	<string>com.mediashelf.app</string>
 	<key>CFBundleInfoDictionaryVersion</key>

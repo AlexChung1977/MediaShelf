@@ -8,6 +8,16 @@ final class PlaybackController {
     let player = AVPlayer()
     private var assetID: UUID?
     private var generation = 0
+    private var preparedID: UUID?
+    private var preparedItem: AVPlayerItem?
+
+    func prepareNext(url: URL, assetID: UUID) {
+        guard preparedID != assetID else { return }
+        preparedID = assetID
+        let item = AVPlayerItem(url: url)
+        item.preferredForwardBufferDuration = 1
+        preparedItem = item
+    }
 
     @discardableResult
     func open(url: URL, assetID: UUID) -> Int {
@@ -17,7 +27,15 @@ final class PlaybackController {
             return token
         }
         self.assetID = assetID
-        player.replaceCurrentItem(with: AVPlayerItem(url: url))
+        let item: AVPlayerItem
+        if preparedID == assetID, let preparedItem {
+            item = preparedItem
+        } else {
+            item = AVPlayerItem(url: url)
+        }
+        preparedID = nil
+        preparedItem = nil
+        player.replaceCurrentItem(with: item)
         player.play()
         return token
     }
@@ -40,9 +58,11 @@ struct VideoCanvas: View {
     let asset: MediaAsset
     @Binding var headroom: CGFloat
     @Binding var chromeVisible: Bool
+    var autoplay = false
     var onPage: (Int) -> Void
     var onDismiss: () -> Void
     var onSignal: (PhotoGestureState.Signal) -> Void
+    var onRevealChrome: () -> Void = {}
 
     @State private var playbackToken = 0
     @State private var gesture = PhotoGestureState()
@@ -54,6 +74,8 @@ struct VideoCanvas: View {
     @State private var singleTap: Task<Void, Never>?
     @State private var isScrubbing = false
     @State private var transportHeight: CGFloat = 0
+    @State private var filmstrip: [CGImage] = []
+    @State private var playing = false
     @EnvironmentObject private var model: AppModel
 
     private var player: AVPlayer { model.playback.player }
@@ -96,8 +118,8 @@ struct VideoCanvas: View {
             }
             .onPreferenceChange(TransportHeightKey.self) { transportHeight = $0 }
             .background {
-                Button(player.rate == 0 ? "播放" : "暫停") {
-                    if player.rate == 0 { player.play() } else { player.pause() }
+                Button(playing ? "暫停" : "播放") {
+                    togglePlayback()
                 }
                 .keyboardShortcut(.space, modifiers: [])
                 .opacity(0)
@@ -106,7 +128,26 @@ struct VideoCanvas: View {
             }
         }
         .onAppear { playbackToken = model.playback.open(url: url, assetID: asset.id) }
+        .onChange(of: asset.id) { _, _ in
+            gesture.resetForNewItem()
+            playbackToken = model.playback.open(url: url, assetID: asset.id)
+        }
         .onDisappear { model.playback.pauseIfOwner(playbackToken) }
+        .task(id: url) {
+            filmstrip = []
+            let frames = await VideoFilmstrip.make(url: url)
+            guard Task.isCancelled == false else { return }
+            filmstrip = frames
+        }
+        .task(id: "\(asset.id)-\(autoplay)") {
+            let center = NotificationCenter.default
+            let name = Notification.Name.AVPlayerItemDidPlayToEndTime
+            for await note in center.notifications(named: name) {
+                guard autoplay else { continue }
+                guard let item = note.object as? AVPlayerItem, item == player.currentItem else { continue }
+                advanceIfPossible()
+            }
+        }
         .task {
             while Task.isCancelled == false {
                 try? await Task.sleep(for: .milliseconds(250))
@@ -115,7 +156,8 @@ struct VideoCanvas: View {
                 if isScrubbing == false, seconds.isFinite { currentSeconds = seconds }
                 let duration = item?.duration.seconds ?? asset.durationSeconds ?? 0
                 if duration.isFinite, duration > 0 { durationSeconds = duration }
-                allowsZoom = player.timeControlStatus != .playing
+                playing = player.timeControlStatus != .paused
+                allowsZoom = playing == false
                 if allowsZoom == false, gesture.scale != 1 {
                     gesture.resetForNewItem()
                 }
@@ -125,6 +167,9 @@ struct VideoCanvas: View {
 
     private func transport(playTick: Binding<Int>) -> some View {
         VStack(spacing: 8) {
+            if filmstrip.isEmpty == false {
+                filmstripBar
+            }
             TouchSlider(
                 value: Binding(
                     get: { currentSeconds },
@@ -141,12 +186,8 @@ struct VideoCanvas: View {
                     seek(by: -10)
                     onSignal(.zoom)
                 }
-                chromeButton(player.rate == 0 ? "播放" : "暫停", systemImage: player.rate == 0 ? "play.fill" : "pause.fill") {
-                    if player.rate == 0 {
-                        player.play()
-                    } else {
-                        player.pause()
-                    }
+                chromeButton(playing ? "暫停" : "播放", systemImage: playing ? "pause.fill" : "play.fill") {
+                    togglePlayback()
                     playTick.wrappedValue += 1
                 }
                 .modifier(PressFeedback(tick: playTick.wrappedValue))
@@ -165,6 +206,61 @@ struct VideoCanvas: View {
         .frame(maxWidth: .infinity)
         .background(.black.opacity(0.55))
         .contentShape(Rectangle())
+    }
+
+    private var filmstripBar: some View {
+        let count = filmstrip.count
+        let active = filmstripIndex(count: count)
+        return HStack(spacing: 3) {
+            ForEach(Array(filmstrip.enumerated()), id: \.offset) { index, image in
+                Button {
+                    seekToFilmFrame(index, count: count)
+                } label: {
+                    Image(decorative: image, scale: 1)
+                        .resizable()
+                        .scaledToFill()
+                        .frame(maxWidth: .infinity)
+                        .frame(height: 40)
+                        .clipped()
+                        .overlay {
+                            RoundedRectangle(cornerRadius: 4)
+                                .strokeBorder(index == active ? Color.white : Color.clear, lineWidth: 2)
+                        }
+                        .clipShape(RoundedRectangle(cornerRadius: 4))
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("預覽 \(index + 1)")
+            }
+        }
+        .frame(height: 40)
+    }
+
+    private func filmstripIndex(count: Int) -> Int {
+        guard count > 0, durationSeconds > 0 else { return 0 }
+        let fraction = min(max(currentSeconds / durationSeconds, 0), 0.999)
+        return min(count - 1, Int(fraction * Double(count)))
+    }
+
+    private func seekToFilmFrame(_ index: Int, count: Int) {
+        guard count > 0, durationSeconds > 0 else { return }
+        let seconds = durationSeconds * (Double(index) + 0.5) / Double(count)
+        seek(to: min(seconds, max(0, durationSeconds - 0.05)))
+    }
+
+    private func togglePlayback() {
+        if player.timeControlStatus == .paused {
+            player.play()
+        } else {
+            player.pause()
+        }
+        onRevealChrome()
+    }
+
+    private func advanceIfPossible() {
+        let items = model.visibleAssets
+        guard let index = items.firstIndex(where: { $0.id == asset.id }),
+              items.indices.contains(index + 1) else { return }
+        onPage(1)
     }
 
     private var fullScreenButton: some View {
@@ -260,7 +356,7 @@ struct VideoCanvas: View {
                 singleTap = Task {
                     try? await Task.sleep(for: .milliseconds(230))
                     guard Task.isCancelled == false else { return }
-                    chromeVisible.toggle()
+                    togglePlayback()
                 }
             }
         }
@@ -285,6 +381,31 @@ struct VideoCanvas: View {
             return SpatialTapGesture(count: count, coordinateSpace: .local, inputKinds: [.directTouch, .indirectTouch, .pointer, .pencil])
         }
         return SpatialTapGesture(count: count, coordinateSpace: .local)
+    }
+}
+
+private enum VideoFilmstrip {
+    static func make(url: URL) async -> [CGImage] {
+        let asset = AVURLAsset(url: url)
+        let duration = (try? await asset.load(.duration))?.seconds ?? 0
+        guard duration.isFinite, duration > 0.3 else { return [] }
+        let count = min(12, max(4, Int(duration / 2)))
+        let generator = AVAssetImageGenerator(asset: asset)
+        generator.appliesPreferredTrackTransform = true
+        generator.maximumSize = CGSize(width: 160, height: 90)
+        generator.requestedTimeToleranceBefore = CMTime(seconds: 0.45, preferredTimescale: 600)
+        generator.requestedTimeToleranceAfter = CMTime(seconds: 0.45, preferredTimescale: 600)
+        let times = (0..<count).map { index in
+            let seconds = duration * (Double(index) + 0.5) / Double(count)
+            return CMTime(seconds: min(seconds, max(0.05, duration - 0.05)), preferredTimescale: 600)
+        }
+        var frames: [CGImage] = []
+        for await result in generator.images(for: times) {
+            if case .success(_, let image, _) = result {
+                frames.append(image)
+            }
+        }
+        return frames
     }
 }
 

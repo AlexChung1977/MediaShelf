@@ -24,6 +24,9 @@ public actor LibraryService {
 
     private var liveSources: [UUID: any MediaSource] = [:]
     private let supportDirectory: URL
+    private var thumbnailBusy = false
+    private var thumbnailAgain = false
+    private var latestThumbnailPriority: Set<UUID> = []
 
     public init(supportDirectory: URL, credentials: CredentialStore = SharedCredentialStore()) {
         self.supportDirectory = supportDirectory
@@ -43,9 +46,13 @@ public actor LibraryService {
         }
     }
 
-    public func snapshot(sourceId: UUID? = nil, kind: MediaKind? = nil) async -> LibrarySnapshot {
+    public func snapshot(
+        sourceId: UUID? = nil,
+        kind: MediaKind? = nil,
+        pathPrefix: String? = nil
+    ) async -> LibrarySnapshot {
         let sources = await index.allSources()
-        let assets = await index.assets(sourceId: sourceId, kind: kind)
+        let assets = await index.assets(sourceId: sourceId, kind: kind, pathPrefix: pathPrefix)
         var states: [UUID: ConnectionState] = [:]
         for source in sources {
             if let live = liveSources[source.id] {
@@ -117,7 +124,6 @@ public actor LibraryService {
             try await source.connect()
         }
         let progress = try await indexer.scan(source: source, recursive: recursive)
-        await processThumbnails()
         return progress
     }
 
@@ -132,17 +138,56 @@ public actor LibraryService {
         return try await source.listDirectory(at: path)
     }
 
-    public func processThumbnails(limit: Int = 24) async {
+    /// Adds media from a folder listing to the index without scanning the rest of the source.
+    @discardableResult
+    public func importListedMedia(sourceId: UUID, entries: [DirectoryEntry]) async throws -> Int {
+        guard let source = liveSources[sourceId] else { return 0 }
+        return try await indexer.importEntries(source: source, entries: entries)
+    }
+
+    public func processThumbnails(
+        limit: Int = 16,
+        priorityAssetIDs: [UUID] = [],
+        onBatch: (@Sendable () async -> Void)? = nil
+    ) async {
+        latestThumbnailPriority = Set(priorityAssetIDs)
+        if thumbnailBusy {
+            thumbnailAgain = true
+            return
+        }
+        thumbnailBusy = true
+        defer { thumbnailBusy = false }
         let provider: @Sendable (UUID) async -> (any MediaSource)? = { [weak self] id in
             await self?.liveSources[id]
         }
-        await thumbnails.requeueUnusableVideoPosters(sourceProvider: provider)
+        repeat {
+            thumbnailAgain = false
+            let priority = latestThumbnailPriority
+            await drainThumbnails(videosOnly: false, limit: limit, priority: priority, provider: provider, onBatch: onBatch)
+            await thumbnails.requeueUnusableVideoPosters(sourceProvider: provider)
+            await drainThumbnails(videosOnly: true, limit: min(limit, 8), priority: priority, provider: provider, onBatch: onBatch)
+        } while thumbnailAgain
+    }
+
+    private func drainThumbnails(
+        videosOnly: Bool,
+        limit: Int,
+        priority: Set<UUID>,
+        provider: @escaping @Sendable (UUID) async -> (any MediaSource)?,
+        onBatch: (@Sendable () async -> Void)?
+    ) async {
         var spins = 0
         while spins < 500 {
-            let pending = await index.pendingThumbs(limit: 1, variants: [.grid])
-            if pending.isEmpty { break }
-            await thumbnails.processQueue(sourceProvider: provider, limit: limit, variants: [.grid])
+            let done = await thumbnails.processQueue(
+                sourceProvider: provider,
+                limit: limit,
+                variants: [.grid],
+                videosOnly: videosOnly,
+                priorityAssetIDs: priority
+            )
+            if done == 0 { break }
             spins += 1
+            if let onBatch { await onBatch() }
         }
     }
 
@@ -154,7 +199,7 @@ public actor LibraryService {
         await index.allFavoriteCategories()
     }
 
-    public func favoriteAssets(categoryId: UUID? = nil) async -> [MediaAsset] {
+    public func favoriteAssets(categoryId: UUID? = nil, kind: MediaKind? = nil) async -> [MediaAsset] {
         let ids: [UUID]
         if let categoryId {
             ids = await index.categoryAssetIDs(categoryId)
@@ -164,10 +209,27 @@ public actor LibraryService {
         var items: [MediaAsset] = []
         for id in ids {
             if let asset = await index.asset(id: id) {
+                if let kind, asset.kind != kind { continue }
                 items.append(asset)
             }
         }
         return items
+    }
+
+    /// Every directory that contains indexed media for this source, including intermediate parents.
+    public func folderPaths(sourceId: UUID) async -> [String] {
+        let assets = await index.assets(sourceId: sourceId)
+        var paths = Set<String>()
+        for asset in assets {
+            var path = (asset.relativePath as NSString).deletingLastPathComponent
+            while path != ".", path.isEmpty == false {
+                paths.insert(path)
+                let parent = (path as NSString).deletingLastPathComponent
+                if parent == path { break }
+                path = parent
+            }
+        }
+        return paths.sorted { $0.localizedStandardCompare($1) == .orderedAscending }
     }
 
     @discardableResult
@@ -274,7 +336,8 @@ public actor LibraryService {
         await index.upsertAsset(asset)
         await thumbnails.enqueueVisible(assetIds: [asset.id])
         try await index.save()
-        await processThumbnails()
+        let assetID = asset.id
+        Task { await processThumbnails(priorityAssetIDs: [assetID]) }
         return asset
     }
 

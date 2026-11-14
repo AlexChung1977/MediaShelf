@@ -8,6 +8,7 @@ struct RootView: View {
     @AppStorage("libraryColumnWidth") private var libraryWidth = 420.0
     @AppStorage("browserPaneHeight") private var browserHeight = 240.0
     @AppStorage("sourcesCollapsed") private var sourcesCollapsed = false
+    @AppStorage("libraryThumbnailSize") private var thumbnailSize = 140.0
     #endif
     #if os(iOS)
     @State private var tab: Tab = .library
@@ -16,12 +17,24 @@ struct RootView: View {
 
     var body: some View {
         Group {
-            if model.playerOccupiesWindow, let asset = model.selectedAsset {
-                ViewerView(asset: asset)
+            if model.playerOccupiesWindow {
+                if let asset = model.selectedAsset {
+                    ViewerView(asset: asset)
+                } else {
+                    ZStack {
+                        Color.black
+                        ProgressView()
+                            .controlSize(.large)
+                            .tint(.white)
+                    }
+                }
             } else {
                 libraryShell
             }
         }
+        .preferredColorScheme(.dark)
+        .tint(ShelfTheme.accent)
+        .background(ShelfTheme.canvas)
         .sheet(isPresented: $model.showAddSheet) {
             AddSourceView()
         }
@@ -100,18 +113,43 @@ struct RootView: View {
                 }
                 libraryAndViewer
             }
+            .background(ShelfTheme.canvas)
             .toolbar {
                 ToolbarItemGroup {
-                    Button(sourcesCollapsed ? "顯示來源" : "收起來源") {
+                    Button {
                         sourcesCollapsed.toggle()
+                    } label: {
+                        Label(sourcesCollapsed ? "顯示來源" : "收起來源", systemImage: sourcesCollapsed ? "sidebar.right" : "sidebar.left")
+                            .labelStyle(.iconOnly)
                     }
-                    Button("連線") { Task { await model.connectSelected() } }
-                    Button("掃描") { Task { await model.scanSelected() } }
-                    Button("新增來源") { model.showAddSheet = true }
-                    Button("移除來源") { model.requestRemoveSelectedSource() }
-                        .disabled(model.selectedSourceId == nil)
+                    .help(sourcesCollapsed ? "顯示來源" : "收起來源")
+                    ThumbnailSizeBar(size: $thumbnailSize, showsChrome: false)
+                        .frame(width: 168)
+                    Button { Task { await model.connectSelected() } } label: {
+                        Label("連線", systemImage: "link")
+                            .labelStyle(.iconOnly)
+                    }
+                    .help("連線")
+                    Button { Task { await model.scanSelected() } } label: {
+                        Label("掃描", systemImage: "arrow.clockwise")
+                            .labelStyle(.iconOnly)
+                    }
+                    .help("掃描")
+                    Button { model.showAddSheet = true } label: {
+                        Label("新增來源", systemImage: "plus")
+                            .labelStyle(.iconOnly)
+                    }
+                    .help("新增來源")
+                    Button { model.requestRemoveSelectedSource() } label: {
+                        Label("移除來源", systemImage: "minus")
+                            .labelStyle(.iconOnly)
+                    }
+                    .help("移除來源")
+                    .disabled(model.selectedSourceId == nil)
                 }
             }
+            .toolbarBackground(ShelfTheme.sidebar, for: .windowToolbar)
+            .toolbarBackground(.visible, for: .windowToolbar)
         }
         .safeAreaInset(edge: .bottom) {
             StatusBar()
@@ -191,14 +229,18 @@ struct StatusBar: View {
             }
             Text(model.statusMessage)
                 .font(.caption)
-                .foregroundStyle(.secondary)
+                .foregroundStyle(ShelfTheme.secondaryText)
+                .lineLimit(1)
             Spacer()
             Text("SMB 區網 · WebDAV 外出")
                 .font(.caption2)
-                .foregroundStyle(.tertiary)
+                .foregroundStyle(ShelfTheme.secondaryText.opacity(0.7))
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 8)
-        .background(.bar)
+        .padding(.horizontal, 14)
+        .padding(.vertical, 7)
+        .background(ShelfTheme.sidebar)
+        .overlay(alignment: .top) {
+            ShelfTheme.hairline.frame(height: 1)
+        }
     }
 }

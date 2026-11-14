@@ -13,7 +13,7 @@ struct ColumnResizeHandle: View {
         ZStack {
             Color.clear
             Rectangle()
-                .fill(Color(nsColor: .separatorColor))
+                .fill(ShelfTheme.hairline)
                 .frame(width: 1)
         }
         .frame(width: 28)
@@ -75,7 +75,7 @@ struct RowResizeHandle: View {
         ZStack {
             Color.clear
             Rectangle()
-                .fill(Color(nsColor: .separatorColor))
+                .fill(ShelfTheme.hairline)
                 .frame(height: 1)
         }
         .frame(height: 28)

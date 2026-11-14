@@ -6,14 +6,17 @@ struct ViewerView: View {
     @EnvironmentObject private var model: AppModel
     @State private var headroom: CGFloat = 1
     @State private var chromeVisible = true
-    @State private var imageData: Data?
+    @State private var frame: CGImage?
+    @State private var frameID: UUID?
     @State private var videoURL: URL?
     @State private var loadFailed = false
     @State private var zoomTick = 0
     @State private var boundaryTick = 0
     @State private var pageTick = 0
     @State private var chromeTick = 0
-    @State private var videoCanvasID = UUID()
+    @State private var slideToken = 0
+    @State private var slideDelta = 0
+    @AppStorage("viewerAutoplay") private var autoplay = false
 
     var body: some View {
         ZStack {
@@ -28,7 +31,17 @@ struct ViewerView: View {
         }
         .task(id: chromeTick) {
             try? await Task.sleep(for: .seconds(3))
-            chromeVisible = false
+            let videoPaused = asset.kind == .video && model.playback.player.timeControlStatus == .paused
+            if videoPaused == false {
+                chromeVisible = false
+            }
+        }
+        .task(id: slideshowID) {
+            guard autoplay, asset.kind == .image, frame != nil else { return }
+            try? await Task.sleep(for: .seconds(5))
+            guard Task.isCancelled == false, autoplay, asset.kind == .image else { return }
+            guard neighbor(1) != nil else { return }
+            requestPage(1)
         }
         .sensoryFeedback(.impact(weight: .light), trigger: zoomTick)
         .sensoryFeedback(.impact(weight: .light), trigger: boundaryTick)
@@ -44,22 +57,29 @@ struct ViewerView: View {
                 asset: asset,
                 headroom: $headroom,
                 chromeVisible: $chromeVisible,
-                onPage: page,
+                autoplay: autoplay,
+                onPage: commitPage,
                 onDismiss: { model.closeViewer() },
-                onSignal: note
+                onSignal: note,
+                onRevealChrome: revealChrome
             )
-            .id(videoCanvasID)
-        } else if asset.kind == .image, let imageData {
+        } else if let frame, frameID == asset.id || (asset.kind == .image && loadFailed == false) {
             PhotoCanvas(
-                data: imageData,
-                extendedRange: wantsExtendedRange,
+                image: frame,
+                itemID: asset.id,
+                imageToken: frameID,
+                previous: stillNeighbor(-1),
+                next: stillNeighbor(1),
+                canGoBack: neighbor(-1) != nil,
+                canGoForward: neighbor(1) != nil,
+                slideToken: slideToken,
+                slideDelta: slideDelta,
                 headroom: $headroom,
                 chromeVisible: $chromeVisible,
-                onPage: page,
+                onPage: commitPage,
                 onDismiss: { model.closeViewer() },
                 onSignal: note
             )
-            .id(asset.id)
         } else if loadFailed {
             Text(asset.kind == .video ? "這個來源還不能串流影片。" : "無法顯示這張相片。")
                 .foregroundStyle(.white)
@@ -90,6 +110,16 @@ struct ViewerView: View {
                 }
                 .menuStyle(.borderlessButton)
                 .accessibilityLabel("分類")
+                chromeButton(
+                    autoplay ? "關閉自動播放" : "自動播放",
+                    systemImage: autoplay ? "play.rectangle.on.rectangle.fill" : "play.rectangle.on.rectangle"
+                ) {
+                    autoplay.toggle()
+                    if autoplay, asset.kind == .video, model.playback.player.timeControlStatus == .paused {
+                        model.playback.player.play()
+                    }
+                }
+                .foregroundStyle(autoplay ? ShelfTheme.accent : .white)
                 if asset.kind == .video, videoURL != nil {
                     chromeButton(
                         model.playerOccupiesWindow ? "結束全螢幕" : "全螢幕",
@@ -125,10 +155,17 @@ struct ViewerView: View {
         }
     }
 
+    private var slideshowID: String {
+        "\(autoplay)-\(asset.id.uuidString)-\(frame != nil)"
+    }
+
+    private func revealChrome() {
+        chromeVisible = true
+        chromeTick += 1
+    }
+
     private var wantsExtendedRange: Bool {
-        if let kind = asset.hdrKind { return kind.usesExtendedRange }
-        guard let imageData, let info = MediaImaging.probeImage(data: imageData) else { return false }
-        return info.hdrKind.usesExtendedRange
+        asset.hdrKind?.usesExtendedRange == true
     }
 
     private var showsHDR: Bool {
@@ -139,9 +176,9 @@ struct ViewerView: View {
         Group {
             Button("關閉") { model.closeViewer() }
                 .keyboardShortcut(.cancelAction)
-            Button("上一項") { page(-1) }
+            Button("上一項") { requestPage(-1) }
                 .keyboardShortcut(.leftArrow)
-            Button("下一項") { page(1) }
+            Button("下一項") { requestPage(1) }
                 .keyboardShortcut(.rightArrow)
         }
         .opacity(0)
@@ -150,28 +187,115 @@ struct ViewerView: View {
     }
 
     private func load() async {
-        imageData = nil
-        videoURL = nil
         loadFailed = false
         chromeVisible = true
-        do {
-            if asset.kind == .video {
-                if let url = await model.library.localFileURL(for: asset) {
-                    videoURL = url
-                    videoCanvasID = UUID()
-                } else {
-                    loadFailed = true
-                }
+        let current = asset
+        if current.kind == .video {
+            guard let url = await model.library.localFileURL(for: current) else {
+                if Task.isCancelled == false { loadFailed = true }
                 return
             }
-            imageData = try await model.library.contents(of: asset)
-        } catch {
+            guard Task.isCancelled == false, asset.id == current.id else { return }
+            videoURL = url
+            frame = nil
+            frameID = nil
+        } else if let cached = model.stills.frame(for: current.id) {
+            showStill(cached, id: current.id)
+        } else if let image = await decodeStill(current) {
+            guard Task.isCancelled == false, asset.id == current.id else { return }
+            model.stills.insert(image, id: current.id)
+            showStill(image, id: current.id)
+        } else if Task.isCancelled == false, asset.id == current.id {
+            frame = nil
+            frameID = nil
             loadFailed = true
+        }
+        guard Task.isCancelled == false, asset.id == current.id else { return }
+        await prefetchAround(current)
+    }
+
+    private func showStill(_ image: CGImage, id: UUID) {
+        if videoURL != nil {
+            model.playback.stop()
+            videoURL = nil
+        }
+        frame = image
+        frameID = id
+    }
+
+    private func prefetchAround(_ current: MediaAsset) async {
+        let items = model.visibleAssets
+        guard let index = items.firstIndex(where: { $0.id == current.id }) else { return }
+        let upcoming = [1, -1, 2].compactMap { delta -> MediaAsset? in
+            let next = index + delta
+            guard items.indices.contains(next) else { return nil }
+            return items[next]
+        }
+        for neighbor in upcoming {
+            if Task.isCancelled { return }
+            if neighbor.kind == .video {
+                guard neighbor.id == upcoming.first?.id,
+                      let url = await model.library.localFileURL(for: neighbor)
+                else { continue }
+                guard Task.isCancelled == false else { return }
+                model.playback.prepareNext(url: url, assetID: neighbor.id)
+                continue
+            }
+            guard neighbor.kind == .image, model.stills.frame(for: neighbor.id) == nil else { continue }
+            guard let image = await decodeStill(neighbor) else { continue }
+            guard Task.isCancelled == false else { return }
+            model.stills.insert(image, id: neighbor.id)
         }
     }
 
-    private func page(_ delta: Int) {
+    private func decodeStill(_ asset: MediaAsset) async -> CGImage? {
+        let knownHDR = asset.hdrKind?.usesExtendedRange
+        if let url = await model.library.localFileURL(for: asset) {
+            let decoded = await Task.detached(priority: .userInitiated) {
+                let extended = knownHDR ?? (MediaImaging.probeImage(url: url)?.hdrKind.usesExtendedRange ?? false)
+                return MediaImaging.displayImage(from: url, maxPixelEdge: 4096, extendedRange: extended).map(DecodedStill.init)
+            }.value
+            return decoded?.image
+        }
+        guard let data = try? await model.library.contents(of: asset) else { return nil }
+        let decoded = await Task.detached(priority: .userInitiated) {
+            let extended = knownHDR ?? (MediaImaging.probeImage(data: data)?.hdrKind.usesExtendedRange ?? false)
+            return MediaImaging.displayImage(from: data, maxPixelEdge: 4096, extendedRange: extended).map(DecodedStill.init)
+        }.value
+        return decoded?.image
+    }
+
+    private func neighbor(_ delta: Int) -> MediaAsset? {
+        let items = model.visibleAssets
+        guard let index = items.firstIndex(where: { $0.id == asset.id }) else { return nil }
+        let next = index + delta
+        guard items.indices.contains(next) else { return nil }
+        return items[next]
+    }
+
+    private func stillNeighbor(_ delta: Int) -> CGImage? {
+        guard let item = neighbor(delta), item.kind == .image else { return nil }
+        return model.stills.frame(for: item.id)
+    }
+
+    private func requestPage(_ delta: Int) {
+        guard neighbor(delta) != nil else {
+            boundaryTick += 1
+            return
+        }
+        if asset.kind == .image, frame != nil {
+            slideDelta = delta
+            slideToken += 1
+        } else {
+            commitPage(delta)
+        }
+    }
+
+    private func commitPage(_ delta: Int) {
         pageTick += 1
+        if let item = neighbor(delta), item.kind == .image, let cached = model.stills.frame(for: item.id) {
+            showStill(cached, id: item.id)
+        }
         model.pageViewer(by: delta)
     }
 
@@ -197,4 +321,28 @@ struct ViewerView: View {
         case .unknown: return ""
         }
     }
+}
+
+@MainActor
+final class StillFrameStore {
+    private var frames: [UUID: CGImage] = [:]
+    private var order: [UUID] = []
+    private let limit = 4
+
+    func frame(for id: UUID) -> CGImage? {
+        frames[id]
+    }
+
+    func insert(_ image: CGImage, id: UUID) {
+        frames[id] = image
+        order.removeAll { $0 == id }
+        order.append(id)
+        while order.count > limit {
+            frames[order.removeFirst()] = nil
+        }
+    }
+}
+
+private struct DecodedStill: @unchecked Sendable {
+    let image: CGImage
 }

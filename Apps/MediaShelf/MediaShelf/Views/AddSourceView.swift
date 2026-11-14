@@ -70,6 +70,9 @@ struct AddSourceView: View {
                         .foregroundStyle(.secondary)
                 }
             }
+            .scrollContentBackground(.hidden)
+            .background(ShelfTheme.canvas)
+            .preferredColorScheme(.dark)
             .navigationTitle("新增來源")
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {

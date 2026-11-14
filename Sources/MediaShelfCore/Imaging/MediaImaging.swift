@@ -93,9 +93,21 @@ public enum MediaImaging {
     }
 
     /// Decode a still for the viewer. HDR expands above reference white only when requested.
-    @MainActor
     public static func displayImage(from data: Data, maxPixelEdge: Int, extendedRange: Bool) -> CGImage? {
-        guard let source = CGImageSourceCreateWithData(data as CFData, nil) else { return nil }
+        guard let source = CGImageSourceCreateWithData(data as CFData, sourceOptions) else { return nil }
+        return displayImage(from: source, maxPixelEdge: maxPixelEdge, extendedRange: extendedRange)
+    }
+
+    public static func displayImage(from url: URL, maxPixelEdge: Int, extendedRange: Bool) -> CGImage? {
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, sourceOptions) else { return nil }
+        return displayImage(from: source, maxPixelEdge: maxPixelEdge, extendedRange: extendedRange)
+    }
+
+    private static var sourceOptions: CFDictionary {
+        [kCGImageSourceShouldCache: false] as CFDictionary
+    }
+
+    private static func displayImage(from source: CGImageSource, maxPixelEdge: Int, extendedRange: Bool) -> CGImage? {
         let options: [CFString: Any] = [
             kCGImageSourceCreateThumbnailFromImageAlways: true,
             kCGImageSourceThumbnailMaxPixelSize: max(1, maxPixelEdge),
@@ -163,6 +175,7 @@ public enum MediaImaging {
             kCGImageSourceCreateThumbnailFromImageAlways: true,
             kCGImageSourceThumbnailMaxPixelSize: max(1, maxEdge),
             kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceShouldCache: false,
             kCGImageSourceDecodeRequest: kCGImageSourceDecodeToSDR,
         ]
         guard let image = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else { return nil }

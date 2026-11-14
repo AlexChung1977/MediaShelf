@@ -34,6 +34,34 @@ public actor MediaIndexer {
         return progress
     }
 
+    /// Indexes media files already listed in one folder. Leaves the rest of the source alone.
+    @discardableResult
+    public func importEntries(source: any MediaSource, entries: [DirectoryEntry]) async throws -> Int {
+        var discovered = 0
+        for entry in entries where entry.isDirectory == false {
+            let kind = MediaKindDetector.detect(fileName: entry.name)
+            guard kind != .unknown else { continue }
+            if await index.findAsset(sourceId: source.config.id, relativePath: entry.path) != nil {
+                continue
+            }
+            let asset = MediaAsset(
+                sourceId: source.config.id,
+                relativePath: entry.path,
+                displayName: entry.name,
+                kind: kind,
+                byteSize: entry.byteSize ?? 0,
+                modifiedAt: entry.modifiedAt ?? Date()
+            )
+            await index.upsertAsset(asset)
+            await ensureThumbPlaceholders(assetId: asset.id, variants: [.grid])
+            discovered += 1
+        }
+        if discovered > 0 {
+            try await index.save()
+        }
+        return discovered
+    }
+
     private func walk(
         source: any MediaSource,
         relativePath: String,
@@ -108,8 +136,8 @@ public actor MediaIndexer {
         }
     }
 
-    private func ensureThumbPlaceholders(assetId: UUID) async {
-        for variant in ThumbVariant.allCases {
+    private func ensureThumbPlaceholders(assetId: UUID, variants: [ThumbVariant] = ThumbVariant.allCases) async {
+        for variant in variants {
             if await index.thumb(assetId: assetId, variant: variant) == nil {
                 await index.upsertThumb(ThumbRecord(assetId: assetId, variant: variant, status: .pending))
             }

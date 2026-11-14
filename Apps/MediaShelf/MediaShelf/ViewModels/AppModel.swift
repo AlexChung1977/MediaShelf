@@ -5,6 +5,30 @@ import MediaShelfCore
 import AppKit
 #endif
 
+enum LibraryKindFilter: String, CaseIterable, Identifiable {
+    case all
+    case image
+    case video
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .all: return "全部"
+        case .image: return "相片"
+        case .video: return "影片"
+        }
+    }
+
+    var mediaKind: MediaKind? {
+        switch self {
+        case .all: return nil
+        case .image: return .image
+        case .video: return .video
+        }
+    }
+}
+
 enum CategoryNamePrompt: Identifiable, Equatable {
     case create(UUID?)
     case rename(UUID)
@@ -32,12 +56,15 @@ final class AppModel: ObservableObject {
     @Published var categoryPendingDeletion: FavoriteCategory?
     @Published var browserPath: String = ""
     @Published var browserEntries: [DirectoryEntry] = []
+    @Published var kindFilter: LibraryKindFilter = .all
+    /// Bumps as thumbnail files land, so visible cells load the new JPEGs.
+    @Published var thumbnailPass = 0
     @Published var selectedAsset: MediaAsset?
     @Published var statusMessage: String = "準備中"
     @Published var isBusy = false
     @Published var showAddSheet = false
     @Published var sourcePendingRemoval: UUID?
-    /// Video fills the window. The library columns stay hidden until this turns off.
+    /// The window shows only the player. The thumbnail library stays hidden until this turns off.
     @Published var playerOccupiesWindow = false
     #if os(macOS)
     private var madeWindowFullScreen = false
@@ -45,6 +72,7 @@ final class AppModel: ObservableObject {
 
     let library: LibraryService
     let playback = PlaybackController()
+    let stills = StillFrameStore()
     private var didBootstrap = false
     private var pendingOpenURLs: [URL] = []
 
@@ -55,7 +83,25 @@ final class AppModel: ObservableObject {
             let support = Self.defaultSupportDirectory()
             self.library = LibraryService(supportDirectory: support)
         }
+        #if os(macOS)
+        if Self.launchingWithFile {
+            playerOccupiesWindow = true
+        }
+        #endif
     }
+
+    #if os(macOS)
+    /// True when Finder or a command-line path is opening a file, before the first frame.
+    private static var launchingWithFile: Bool {
+        if FinderOpenBridge.queued.isEmpty == false { return true }
+        return ProcessInfo.processInfo.arguments.dropFirst().contains { argument in
+            guard argument.hasPrefix("-") == false else { return false }
+            var isDirectory: ObjCBool = false
+            return FileManager.default.fileExists(atPath: argument, isDirectory: &isDirectory)
+                && isDirectory.boolValue == false
+        }
+    }
+    #endif
 
     func bootstrap() async {
         isBusy = true
@@ -65,20 +111,28 @@ final class AppModel: ObservableObject {
             if await library.snapshot().sources.isEmpty {
                 try await library.installDemoSources()
             }
-            await refresh()
-            statusMessage = "正在產生縮圖…"
-            await library.processThumbnails()
-            await refresh()
-            didBootstrap = true
             let opened = pendingOpenURLs
             pendingOpenURLs.removeAll()
+            didBootstrap = true
             if opened.isEmpty {
-                statusMessage = "就緒 · LAN 用 SMB，外出用 WebDAV"
+                await refresh()
+                statusMessage = "正在產生縮圖…"
+                await generateThumbnails()
+                await refresh()
+                let late = pendingOpenURLs
+                pendingOpenURLs.removeAll()
+                if late.isEmpty {
+                    statusMessage = "就緒 · LAN 用 SMB，外出用 WebDAV"
+                } else {
+                    await openFiles(late)
+                }
             } else {
                 await openFiles(opened)
+                Task { await self.generateThumbnails() }
             }
         } catch {
             didBootstrap = true
+            if selectedAsset == nil { playerOccupiesWindow = false }
             statusMessage = error.localizedDescription
         }
     }
@@ -89,6 +143,7 @@ final class AppModel: ObservableObject {
             guard pendingOpenURLs.contains(where: { $0.standardizedFileURL.path == path }) == false else { continue }
             pendingOpenURLs.append(url)
         }
+        playerOccupiesWindow = true
         guard didBootstrap else { return }
         let batch = pendingOpenURLs
         pendingOpenURLs.removeAll()
@@ -96,12 +151,17 @@ final class AppModel: ObservableObject {
     }
 
     func openFiles(_ urls: [URL]) async {
+        playback.stop()
+        selectedAsset = nil
+        playerOccupiesWindow = true
+        statusMessage = "正在開啟…"
         var first: MediaAsset?
         for url in urls {
             guard let asset = try? await library.adoptFile(at: url) else { continue }
             if first == nil { first = asset }
         }
         guard let asset = first else {
+            playerOccupiesWindow = false
             statusMessage = "沒有可播放的相片或影片"
             return
         }
@@ -109,16 +169,31 @@ final class AppModel: ObservableObject {
         selectedSourceId = asset.sourceId
         let parent = (asset.relativePath as NSString).deletingLastPathComponent
         browserPath = parent == "." ? "" : parent
+        if let required = kindFilter.mediaKind, asset.kind != required {
+            kindFilter = .all
+        }
+        selectedAsset = asset
+        playerOccupiesWindow = true
+        statusMessage = "已開啟 \(asset.displayName)"
         await refresh()
         await reloadBrowser()
         selectedAsset = asset
-        statusMessage = "已開啟 \(asset.displayName)"
+        playerOccupiesWindow = true
     }
 
     func refresh() async {
-        var next = await library.snapshot(sourceId: showingFavorites ? nil : selectedSourceId)
+        if showingFavorites == false, selectedSourceId == nil {
+            selectedSourceId = await library.snapshot().sources.first?.id
+        }
+        let kind = kindFilter.mediaKind
+        let prefix = folderPrefix
+        var next = await library.snapshot(
+            sourceId: showingFavorites ? nil : selectedSourceId,
+            kind: showingFavorites ? nil : kind,
+            pathPrefix: showingFavorites ? nil : prefix
+        )
         if showingFavorites {
-            next.assets = await library.favoriteAssets(categoryId: selectedFavoriteCategoryId)
+            next.assets = await library.favoriteAssets(categoryId: selectedFavoriteCategoryId, kind: kind)
         }
         snapshot = next
         favoriteCategories = await library.favoriteCategories()
@@ -127,9 +202,42 @@ final class AppModel: ObservableObject {
            favoriteCategories.contains(where: { $0.id == selectedFavoriteCategoryId }) == false {
             self.selectedFavoriteCategoryId = nil
         }
-        if showingFavorites == false, selectedSourceId == nil {
-            selectedSourceId = snapshot.sources.first?.id
+        if playerOccupiesWindow == false,
+           let selectedAsset,
+           snapshot.assets.contains(where: { $0.id == selectedAsset.id }) == false {
+            closeViewer()
         }
+    }
+
+    /// Empty browser path means the whole source. A chosen folder includes everything nested under it.
+    private var folderPrefix: String? {
+        browserPath.isEmpty ? nil : browserPath
+    }
+
+    /// What the thumbnail grid shows. Folder scope applies immediately, before the index snapshot catches up.
+    var visibleAssets: [MediaAsset] {
+        let assets = snapshot.assets
+        guard showingFavorites == false, let prefix = folderPrefix else { return assets }
+        return assets.filter { asset in
+            asset.relativePath == prefix || asset.relativePath.hasPrefix(prefix + "/")
+        }
+    }
+
+    func setKindFilter(_ filter: LibraryKindFilter) async {
+        guard kindFilter != filter else { return }
+        kindFilter = filter
+        await refresh()
+    }
+
+    func generateThumbnails() async {
+        let priority = snapshot.assets.map(\.id)
+        await library.processThumbnails(priorityAssetIDs: priority) { [weak self] in
+            await self?.noteThumbnailsUpdated()
+        }
+    }
+
+    func noteThumbnailsUpdated() {
+        thumbnailPass += 1
     }
 
     func selectSource(_ id: UUID?) async {
@@ -294,8 +402,9 @@ final class AppModel: ObservableObject {
         do {
             statusMessage = "掃描中…"
             let progress = try await library.scan(sourceId: id)
-            await library.processThumbnails()
             await refresh()
+            statusMessage = "正在產生縮圖…"
+            await generateThumbnails()
             statusMessage = "掃描完成 · \(progress.discoveredAssets) 筆新媒體 · 共掃 \(progress.scannedFiles) 項"
         } catch {
             statusMessage = error.localizedDescription
@@ -312,7 +421,14 @@ final class AppModel: ObservableObject {
             return
         }
         do {
-            browserEntries = try await library.listDirectory(sourceId: id, path: browserPath)
+            let entries = try await library.listDirectory(sourceId: id, path: browserPath)
+            browserEntries = entries
+            let added = try await library.importListedMedia(sourceId: id, entries: entries)
+            await refresh()
+            if added > 0 {
+                statusMessage = "正在產生縮圖…"
+                Task { await generateThumbnails() }
+            }
         } catch {
             browserEntries = []
             statusMessage = error.localizedDescription
@@ -323,14 +439,20 @@ final class AppModel: ObservableObject {
         if entry.isDirectory {
             browserPath = entry.path
             await reloadBrowser()
-        } else if let asset = snapshot.assets.first(where: { $0.relativePath == entry.path }) {
-            selectedAsset = asset
+        } else {
+            if visibleAssets.contains(where: { $0.relativePath == entry.path }) == false,
+               let id = selectedSourceId {
+                _ = try? await library.importListedMedia(sourceId: id, entries: [entry])
+                await refresh()
+            }
+            selectedAsset = visibleAssets.first { $0.relativePath == entry.path }
+                ?? snapshot.assets.first { $0.relativePath == entry.path }
         }
     }
 
     func pageViewer(by delta: Int) {
         guard let current = selectedAsset else { return }
-        let items = snapshot.assets
+        let items = visibleAssets
         guard let index = items.firstIndex(where: { $0.id == current.id }) else { return }
         let next = index + delta
         guard items.indices.contains(next) else { return }
@@ -390,6 +512,7 @@ final class AppModel: ObservableObject {
         guard browserPath.isEmpty == false else { return }
         browserPath = (browserPath as NSString).deletingLastPathComponent
         if browserPath == "." { browserPath = "" }
+        await refresh()
         await reloadBrowser()
     }
 

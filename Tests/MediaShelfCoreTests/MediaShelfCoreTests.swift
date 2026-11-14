@@ -227,6 +227,7 @@ final class MediaShelfCoreTests: XCTestCase {
         let source = try await library.addSource(name: "PNG", kind: .localFolder, rootURI: folder.path)
         try await library.connect(sourceId: source.id)
         _ = try await library.scan(sourceId: source.id)
+        await library.processThumbnails()
         let assets = await library.snapshot(sourceId: source.id).assets
         let asset = try XCTUnwrap(assets.first)
         XCTAssertEqual(asset.width, 16)
@@ -236,6 +237,65 @@ final class MediaShelfCoreTests: XCTestCase {
         let thumbPath = await library.thumbPath(assetId: asset.id, variant: .grid)
         let thumb = try XCTUnwrap(thumbPath)
         XCTAssertTrue(thumb.hasSuffix(".jpg"))
+    }
+
+    func testBrowsingAFolderIndexesItsFiles() async throws {
+        let folder = FileManager.default.temporaryDirectory
+            .appendingPathComponent("mediashelf-browse-\(UUID().uuidString)", isDirectory: true)
+        let month = folder.appendingPathComponent("2025/06", isDirectory: true)
+        try FileManager.default.createDirectory(at: month, withIntermediateDirectories: true)
+        try Data([0xFF, 0xD8, 0xFF, 0xD9]).write(to: month.appendingPathComponent("IMG_0542.HEIC"))
+        try Data("clip".utf8).write(to: month.appendingPathComponent("IMG_0542.MOV"))
+        try Data("note".utf8).write(to: month.appendingPathComponent("readme.txt"))
+
+        let support = FileManager.default.temporaryDirectory
+            .appendingPathComponent("mediashelf-browse-idx-\(UUID().uuidString)", isDirectory: true)
+        let library = LibraryService(supportDirectory: support)
+        try await library.bootstrap()
+        let source = try await library.addSource(name: "Family", kind: .localFolder, rootURI: folder.path)
+        let entries = try await library.listDirectory(sourceId: source.id, path: "2025/06")
+        let added = try await library.importListedMedia(sourceId: source.id, entries: entries)
+        XCTAssertEqual(added, 2)
+
+        let assets = await library.snapshot(sourceId: source.id, pathPrefix: "2025/06").assets
+        XCTAssertEqual(Set(assets.map(\.relativePath)), ["2025/06/IMG_0542.HEIC", "2025/06/IMG_0542.MOV"])
+        let again = try await library.importListedMedia(sourceId: source.id, entries: entries)
+        XCTAssertEqual(again, 0)
+    }
+
+    func testFolderAndKindFilters() async throws {
+        let support = FileManager.default.temporaryDirectory
+            .appendingPathComponent("mediashelf-filter-\(UUID().uuidString)", isDirectory: true)
+        let library = LibraryService(supportDirectory: support)
+        try await library.bootstrap()
+        let source = try await library.addSource(name: "Filter", kind: .localFolder, rootURI: "/tmp/mediashelf-filter")
+
+        func asset(path: String, kind: MediaKind) -> MediaAsset {
+            MediaAsset(
+                sourceId: source.id,
+                relativePath: path,
+                displayName: (path as NSString).lastPathComponent,
+                kind: kind,
+                byteSize: 1,
+                modifiedAt: Date()
+            )
+        }
+        await library.index.upsertAsset(asset(path: "trip/a.jpg", kind: .image))
+        await library.index.upsertAsset(asset(path: "trip/clip.mp4", kind: .video))
+        await library.index.upsertAsset(asset(path: "trip/day/nested.jpg", kind: .image))
+        await library.index.upsertAsset(asset(path: "other/c.jpg", kind: .image))
+
+        let trip = await library.snapshot(sourceId: source.id, pathPrefix: "trip").assets
+        XCTAssertEqual(Set(trip.map(\.relativePath)), ["trip/a.jpg", "trip/clip.mp4", "trip/day/nested.jpg"])
+
+        let photos = await library.snapshot(sourceId: source.id, kind: .image, pathPrefix: "trip").assets
+        XCTAssertEqual(Set(photos.map(\.relativePath)), ["trip/a.jpg", "trip/day/nested.jpg"])
+
+        let day = await library.snapshot(sourceId: source.id, pathPrefix: "trip/day").assets
+        XCTAssertEqual(day.map(\.relativePath), ["trip/day/nested.jpg"])
+
+        let folders = await library.folderPaths(sourceId: source.id)
+        XCTAssertEqual(folders, ["other", "trip", "trip/day"])
     }
 
     func testPhotoGesturesPageZoomAndDismiss() {

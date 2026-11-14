@@ -52,11 +52,14 @@ struct SourceSidebar: View {
                 ForEach(model.snapshot.sources) { source in
                     HStack {
                         Image(systemName: icon(for: source.kind))
+                            .foregroundStyle(ShelfTheme.accent)
+                            .frame(width: 18)
                         VStack(alignment: .leading, spacing: 2) {
                             Text(source.name)
+                                .lineLimit(1)
                             Text(source.kind == .smb ? "LAN · SMB" : source.kind == .webdav ? "外出 · WebDAV" : "本機")
                                 .font(.caption2)
-                                .foregroundStyle(.secondary)
+                                .foregroundStyle(ShelfTheme.secondaryText)
                         }
                         Spacer()
                         Circle()
@@ -78,6 +81,9 @@ struct SourceSidebar: View {
             }
         }
         .modifier(SourceSwipeContainer())
+        .listStyle(.sidebar)
+        .scrollContentBackground(.hidden)
+        .background(ShelfTheme.sidebar)
         .navigationTitle("MediaShelf")
     }
 
@@ -91,18 +97,22 @@ struct SourceSidebar: View {
         Button(action: action) {
             HStack(spacing: 8) {
                 Image(systemName: selected ? "\(systemImage).fill" : systemImage)
+                    .foregroundStyle(selected ? ShelfTheme.accent : ShelfTheme.secondaryText)
+                    .frame(width: 18)
                 Text(title)
                     .lineLimit(1)
+                    .foregroundStyle(selected ? Color.white : ShelfTheme.secondaryText)
                 Spacer()
                 Text("\(count)")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(ShelfTheme.secondaryText)
             }
-            .frame(maxWidth: .infinity, minHeight: 36)
+            .frame(maxWidth: .infinity, minHeight: 32)
+            .padding(.horizontal, 4)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .listRowBackground(selected ? Color.accentColor.opacity(0.18) : Color.clear)
+        .listRowBackground(selected ? ShelfTheme.accent.opacity(0.18) : Color.clear)
     }
 
 private struct SourceSwipeContainer: ViewModifier {
