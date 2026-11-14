@@ -1,4 +1,4 @@
-# MediaShelf（LuminaAI）
+# MediaShelf
 
 跨 **macOS / iOS** 的本機 + NAS 媒體瀏覽器初版。
 
