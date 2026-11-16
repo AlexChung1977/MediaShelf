@@ -26,6 +26,7 @@ public actor LibraryService {
     private let supportDirectory: URL
     private var thumbnailBusy = false
     private var thumbnailAgain = false
+    private var thumbnailsPaused = false
     private var latestThumbnailPriority: Set<UUID> = []
 
     public init(supportDirectory: URL, credentials: CredentialStore = SharedCredentialStore()) {
@@ -145,6 +146,11 @@ public actor LibraryService {
         return try await indexer.importEntries(source: source, entries: entries)
     }
 
+    /// Holds background thumbnail reads so the viewer gets the whole NAS link.
+    public func setThumbnailsPaused(_ paused: Bool) {
+        thumbnailsPaused = paused
+    }
+
     public func processThumbnails(
         limit: Int = 16,
         priorityAssetIDs: [UUID] = [],
@@ -178,6 +184,9 @@ public actor LibraryService {
     ) async {
         var spins = 0
         while spins < 500 {
+            while thumbnailsPaused {
+                try? await Task.sleep(for: .milliseconds(500))
+            }
             let done = await thumbnails.processQueue(
                 sourceProvider: provider,
                 limit: limit,
@@ -265,6 +274,84 @@ public actor LibraryService {
 
     public func thumbPath(assetId: UUID, variant: ThumbVariant) async -> String? {
         await thumbnails.thumbURL(assetId: assetId, variant: variant)?.path
+    }
+
+    /// Moves files to the system Trash and drops them from the library index.
+    @discardableResult
+    public func trashAssets(_ ids: [UUID]) async throws -> Int {
+        var done = 0
+        for id in ids {
+            guard let asset = await index.asset(id: id) else { continue }
+            guard let url = await localFileURL(for: asset) else {
+                throw MediaShelfError.unsupported("這個來源不能刪除檔案。")
+            }
+            var resulting: NSURL?
+            try FileManager.default.trashItem(at: url, resultingItemURL: &resulting)
+            let thumbPaths = await index.removeAsset(id: id)
+            for path in thumbPaths {
+                try? FileManager.default.removeItem(atPath: path)
+            }
+            done += 1
+        }
+        if done > 0 { try await index.save() }
+        return done
+    }
+
+    /// Moves files into `destination` on disk. Keeps index entries when the folder is still under the same source.
+    @discardableResult
+    public func moveAssets(_ ids: [UUID], to destination: URL) async throws -> Int {
+        var isDirectory: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: destination.path, isDirectory: &isDirectory),
+              isDirectory.boolValue
+        else {
+            throw MediaShelfError.notFound(destination.path)
+        }
+        var done = 0
+        for id in ids {
+            guard var asset = await index.asset(id: id) else { continue }
+            guard let sourceURL = await localFileURL(for: asset) else {
+                throw MediaShelfError.unsupported("這個來源不能移動檔案。")
+            }
+            let target = uniqueURL(in: destination, preferredName: sourceURL.lastPathComponent)
+            try FileManager.default.moveItem(at: sourceURL, to: target)
+            if let relative = await relativePath(for: target, sourceId: asset.sourceId) {
+                asset.relativePath = relative
+                asset.displayName = target.lastPathComponent
+                await index.upsertAsset(asset)
+            } else {
+                let thumbPaths = await index.removeAsset(id: id)
+                for path in thumbPaths {
+                    try? FileManager.default.removeItem(atPath: path)
+                }
+            }
+            done += 1
+        }
+        if done > 0 { try await index.save() }
+        return done
+    }
+
+    private func relativePath(for file: URL, sourceId: UUID) async -> String? {
+        guard let source = liveSources[sourceId],
+              let root = await source.localFileURL(at: "")
+        else { return nil }
+        let rootPath = root.standardizedFileURL.path
+        let filePath = file.standardizedFileURL.path
+        guard filePath == rootPath || filePath.hasPrefix(rootPath + "/") else { return nil }
+        if filePath == rootPath { return "" }
+        return String(filePath.dropFirst(rootPath.count + 1))
+    }
+
+    private func uniqueURL(in directory: URL, preferredName: String) -> URL {
+        let base = (preferredName as NSString).deletingPathExtension
+        let ext = (preferredName as NSString).pathExtension
+        var candidate = directory.appendingPathComponent(preferredName)
+        var index = 1
+        while FileManager.default.fileExists(atPath: candidate.path) {
+            let name = ext.isEmpty ? "\(base) \(index)" : "\(base) \(index).\(ext)"
+            candidate = directory.appendingPathComponent(name)
+            index += 1
+        }
+        return candidate
     }
 
     public func contents(of asset: MediaAsset, maxBytes: Int? = nil) async throws -> Data {

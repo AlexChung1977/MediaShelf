@@ -60,6 +60,9 @@ final class AppModel: ObservableObject {
     /// Bumps as thumbnail files land, so visible cells load the new JPEGs.
     @Published var thumbnailPass = 0
     @Published var selectedAsset: MediaAsset?
+    @Published var isSelecting = false
+    @Published var selectedAssetIDs: Set<UUID> = []
+    @Published var confirmTrashSelection = false
     @Published var statusMessage: String = "準備中"
     @Published var isBusy = false
     @Published var showAddSheet = false
@@ -116,6 +119,9 @@ final class AppModel: ObservableObject {
             didBootstrap = true
             if opened.isEmpty {
                 await refresh()
+                statusMessage = "正在連線…"
+                await connectNetworkSources()
+                await reloadBrowser()
                 statusMessage = "正在產生縮圖…"
                 await generateThumbnails()
                 await refresh()
@@ -128,6 +134,7 @@ final class AppModel: ObservableObject {
                 }
             } else {
                 await openFiles(opened)
+                Task { await self.connectNetworkSources() }
                 Task { await self.generateThumbnails() }
             }
         } catch {
@@ -238,6 +245,63 @@ final class AppModel: ObservableObject {
 
     func noteThumbnailsUpdated() {
         thumbnailPass += 1
+    }
+
+    func beginSelecting() {
+        isSelecting = true
+        selectedAssetIDs = []
+        selectedAsset = nil
+        playerOccupiesWindow = false
+    }
+
+    func cancelSelecting() {
+        isSelecting = false
+        selectedAssetIDs = []
+        confirmTrashSelection = false
+    }
+
+    func toggleAssetSelection(_ asset: MediaAsset) {
+        if selectedAssetIDs.contains(asset.id) {
+            selectedAssetIDs.remove(asset.id)
+        } else {
+            selectedAssetIDs.insert(asset.id)
+        }
+    }
+
+    func selectAllVisible() {
+        selectedAssetIDs = Set(visibleAssets.map(\.id))
+    }
+
+    func trashSelectedAssets() async {
+        let ids = Array(selectedAssetIDs)
+        guard ids.isEmpty == false else { return }
+        isBusy = true
+        defer { isBusy = false }
+        do {
+            let count = try await library.trashAssets(ids)
+            cancelSelecting()
+            await refresh()
+            await reloadBrowser()
+            statusMessage = "已移到垃圾桶 \(count) 項"
+        } catch {
+            statusMessage = error.localizedDescription
+        }
+    }
+
+    func moveSelectedAssets(to destination: URL) async {
+        let ids = Array(selectedAssetIDs)
+        guard ids.isEmpty == false else { return }
+        isBusy = true
+        defer { isBusy = false }
+        do {
+            let count = try await library.moveAssets(ids, to: destination)
+            cancelSelecting()
+            await refresh()
+            await reloadBrowser()
+            statusMessage = "已移動 \(count) 項"
+        } catch {
+            statusMessage = error.localizedDescription
+        }
     }
 
     func selectSource(_ id: UUID?) async {
@@ -382,11 +446,45 @@ final class AppModel: ObservableObject {
         }
     }
 
+    /// SMB、WebDAV，以及掛在 /Volumes 的 NAS 資料夾，啟動時直接連線。
+    func connectNetworkSources() async {
+        // Prefer Finder-mounted folders; the in-app SMB type now mounts the same way.
+        let sources = await library.snapshot().sources.filter(Self.shouldAutoConnect)
+        for source in sources {
+            await prepareVolumeIfNeeded(source)
+            try? await library.connect(sourceId: source.id)
+        }
+        await refresh()
+    }
+
+    private func prepareVolumeIfNeeded(_ source: MediaSourceConfig) async {
+        #if os(macOS)
+        guard source.kind == .localFolder else { return }
+        statusMessage = "正在掛載 NAS…"
+        let mounted = await NASVolumeMount.shared.ensureMounted(rootPath: source.rootURI)
+        if mounted == false {
+            statusMessage = "NAS 還沒掛載。請確認 NAS 已開機，並允許 MediaShelf 使用區域網路。"
+        }
+        #endif
+    }
+
+    private static func shouldAutoConnect(_ source: MediaSourceConfig) -> Bool {
+        switch source.kind {
+        case .smb, .webdav:
+            return true
+        case .localFolder:
+            return source.rootURI.hasPrefix("/Volumes/")
+        }
+    }
+
     func connectSelected() async {
         guard let id = selectedSourceId else { return }
         isBusy = true
         defer { isBusy = false }
         do {
+            if let source = snapshot.sources.first(where: { $0.id == id }) {
+                await prepareVolumeIfNeeded(source)
+            }
             try await library.connect(sourceId: id)
             statusMessage = "已連線"
             await refresh()
@@ -541,9 +639,65 @@ final class AppModel: ObservableObject {
         }
     }
 
+    /// Prefer the Synology `home` share so thumbs and the index can be shared with other devices.
+    /// Falls back to the Mac-local Application Support folder when the volume is offline.
     private static func defaultSupportDirectory() -> URL {
-        let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
-            ?? FileManager.default.temporaryDirectory
-        return base.appendingPathComponent("MediaShelf", isDirectory: true)
+        let local = (FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? FileManager.default.temporaryDirectory)
+            .appendingPathComponent("MediaShelf", isDirectory: true)
+        let nas = URL(fileURLWithPath: "/Volumes/home/MediaShelf", isDirectory: true)
+        let home = URL(fileURLWithPath: "/Volumes/home", isDirectory: true)
+        guard FileManager.default.fileExists(atPath: home.path) else { return local }
+        try? FileManager.default.createDirectory(at: nas, withIntermediateDirectories: true)
+        var isDirectory: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: nas.path, isDirectory: &isDirectory),
+              isDirectory.boolValue,
+              FileManager.default.isWritableFile(atPath: nas.path)
+        else { return local }
+        migrateLibraryIfNeeded(from: local, to: nas)
+        return nas
+    }
+
+    /// Copies index and thumbs onto the NAS the first time that folder is empty.
+    private static func migrateLibraryIfNeeded(from local: URL, to nas: URL) {
+        let nasIndex = nas.appendingPathComponent("index.json")
+        let localIndex = local.appendingPathComponent("index.json")
+        let marker = nas.appendingPathComponent(".migrated-from-mac")
+        if FileManager.default.fileExists(atPath: nasIndex.path)
+            || FileManager.default.fileExists(atPath: marker.path)
+        {
+            return
+        }
+        guard FileManager.default.fileExists(atPath: localIndex.path) else {
+            FileManager.default.createFile(atPath: marker.path, contents: Data())
+            return
+        }
+        let localThumbs = local.appendingPathComponent("Thumbs", isDirectory: true)
+        let nasThumbs = nas.appendingPathComponent("Thumbs", isDirectory: true)
+        if let data = try? Data(contentsOf: localIndex),
+           var text = String(data: data, encoding: .utf8)
+        {
+            // Absolute thumb paths in the index must point at the NAS copy.
+            text = text.replacingOccurrences(of: localThumbs.path, with: nasThumbs.path)
+            try? text.data(using: .utf8)?.write(to: nasIndex, options: .atomic)
+        } else {
+            try? FileManager.default.copyItem(at: localIndex, to: nasIndex)
+        }
+        if FileManager.default.fileExists(atPath: localThumbs.path) {
+            try? FileManager.default.createDirectory(at: nasThumbs, withIntermediateDirectories: true)
+            // Copy in the background so the first launch is not blocked by hundreds of MB.
+            DispatchQueue.global(qos: .utility).async {
+                let enumerator = FileManager.default.enumerator(at: localThumbs, includingPropertiesForKeys: nil)
+                while let file = enumerator?.nextObject() as? URL {
+                    let destination = nasThumbs.appendingPathComponent(file.lastPathComponent)
+                    if FileManager.default.fileExists(atPath: destination.path) == false {
+                        try? FileManager.default.copyItem(at: file, to: destination)
+                    }
+                }
+                FileManager.default.createFile(atPath: marker.path, contents: Data())
+            }
+        } else {
+            FileManager.default.createFile(atPath: marker.path, contents: Data())
+        }
     }
 }

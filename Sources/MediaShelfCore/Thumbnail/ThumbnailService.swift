@@ -110,6 +110,12 @@ public actor ThumbnailService {
 
         let rendered = await Self.render(jobs, videosOnly: videosOnly, generator: generator)
         for (job, data) in zip(jobs, rendered) {
+            if job.asset.kind == .video, job.asset.durationSeconds == nil, let url = job.localURL,
+               let info = await MediaImaging.probeVideo(url: url), info.durationSeconds != nil {
+                var asset = job.asset
+                asset.durationSeconds = info.durationSeconds
+                await index.upsertAsset(asset)
+            }
             if let data {
                 do {
                     let path = try write(data, assetID: job.asset.id, variant: job.record.variant)
@@ -256,9 +262,28 @@ public actor ThumbnailService {
 
     public func thumbURL(assetId: UUID, variant: ThumbVariant) async -> URL? {
         guard let record = await index.thumb(assetId: assetId, variant: variant),
-              record.status == .ready,
-              let path = record.filePath
+              record.status == .ready
         else { return nil }
-        return URL(fileURLWithPath: path)
+        if let path = record.filePath {
+            let url = URL(fileURLWithPath: path)
+            if FileManager.default.fileExists(atPath: url.path) { return url }
+        }
+        // Shared / migrated libraries may keep an old absolute path; the file still lives here.
+        let nameStem = "\(assetId.uuidString)_\(variant.rawValue)"
+        for ext in ["jpg", "thumb"] {
+            let candidate = cacheDirectory.appendingPathComponent("\(nameStem).\(ext)")
+            if FileManager.default.fileExists(atPath: candidate.path) { return candidate }
+        }
+        // While the first NAS sync is still copying, fall back to the Mac-local cache.
+        if let local = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first?
+            .appendingPathComponent("MediaShelf/Thumbs", isDirectory: true),
+           local.standardizedFileURL != cacheDirectory.standardizedFileURL
+        {
+            for ext in ["jpg", "thumb"] {
+                let candidate = local.appendingPathComponent("\(nameStem).\(ext)")
+                if FileManager.default.fileExists(atPath: candidate.path) { return candidate }
+            }
+        }
+        return nil
     }
 }

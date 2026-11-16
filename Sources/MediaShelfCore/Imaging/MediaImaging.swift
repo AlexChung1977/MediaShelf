@@ -55,7 +55,8 @@ public enum MediaImaging {
             let hdr = descriptions.first.map(hdrKind(from:)) ?? .sdr
             return VideoMediaInfo(hdrKind: hdr, durationSeconds: seconds)
         } catch {
-            return nil
+            guard let seconds = FFmpegFrames.durationSeconds(url: url) else { return nil }
+            return VideoMediaInfo(hdrKind: .sdr, durationSeconds: seconds)
         }
     }
 
@@ -89,7 +90,7 @@ public enum MediaImaging {
                 return jpeg
             }
         }
-        return nil
+        return FFmpegFrames.posterJPEG(url: url, maxEdge: maxEdge)
     }
 
     /// Decode a still for the viewer. HDR expands above reference white only when requested.

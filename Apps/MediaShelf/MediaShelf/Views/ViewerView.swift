@@ -9,7 +9,12 @@ struct ViewerView: View {
     @State private var frame: CGImage?
     @State private var frameID: UUID?
     @State private var videoURL: URL?
+    @State private var segmentDirectory: URL?
+    @State private var totalSeconds: Double?
     @State private var loadFailed = false
+    @State private var playbackError: String?
+    @State private var preparing = false
+    @State private var preparingText = ""
     @State private var zoomTick = 0
     @State private var boundaryTick = 0
     @State private var pageTick = 0
@@ -29,8 +34,15 @@ struct ViewerView: View {
         .task(id: asset.id) {
             await load()
         }
+        .onAppear {
+            Task { await model.library.setThumbnailsPaused(true) }
+        }
+        .onDisappear {
+            Task { await model.library.setThumbnailsPaused(false) }
+        }
         .task(id: chromeTick) {
-            try? await Task.sleep(for: .seconds(3))
+            try? await Task.sleep(for: .seconds(asset.kind == .video ? 6 : 3))
+            guard Task.isCancelled == false else { return }
             let videoPaused = asset.kind == .video && model.playback.player.timeControlStatus == .paused
             if videoPaused == false {
                 chromeVisible = false
@@ -54,6 +66,8 @@ struct ViewerView: View {
         if asset.kind == .video, let videoURL {
             VideoCanvas(
                 url: videoURL,
+                totalSeconds: totalSeconds,
+                segmentDirectory: segmentDirectory,
                 asset: asset,
                 headroom: $headroom,
                 chromeVisible: $chromeVisible,
@@ -81,11 +95,22 @@ struct ViewerView: View {
                 onSignal: note
             )
         } else if loadFailed {
-            Text(asset.kind == .video ? "這個來源還不能串流影片。" : "無法顯示這張相片。")
+            Text(playbackError ?? (asset.kind == .video ? "無法播放這部影片。" : "無法顯示這張相片。"))
                 .foregroundStyle(.white)
+                .multilineTextAlignment(.center)
+                .padding(.horizontal, 32)
         } else {
-            ProgressView()
-                .tint(.white)
+            VStack(spacing: 12) {
+                ProgressView()
+                    .tint(.white)
+                if preparing, preparingText.isEmpty == false {
+                    Text(preparingText)
+                        .font(.callout)
+                        .foregroundStyle(.white.opacity(0.8))
+                        .multilineTextAlignment(.center)
+                        .padding(.horizontal, 32)
+                }
+            }
         }
     }
 
@@ -188,17 +213,52 @@ struct ViewerView: View {
 
     private func load() async {
         loadFailed = false
+        playbackError = nil
+        preparing = false
+        preparingText = ""
+        segmentDirectory = nil
+        totalSeconds = nil
         chromeVisible = true
         let current = asset
         if current.kind == .video {
-            guard let url = await model.library.localFileURL(for: current) else {
+            guard let file = await model.library.localFileURL(for: current) else {
                 if Task.isCancelled == false { loadFailed = true }
                 return
             }
+            let prepared = await PlayableVideo.shared.prepare(file) { text in
+                Task { @MainActor in
+                    preparing = true
+                    preparingText = text
+                }
+            }
             guard Task.isCancelled == false, asset.id == current.id else { return }
-            videoURL = url
-            frame = nil
-            frameID = nil
+            preparing = false
+            switch prepared {
+            case .ready(let file):
+                videoURL = file.url
+                segmentDirectory = file.segmentDirectory
+                totalSeconds = file.totalSeconds
+                frame = nil
+                frameID = nil
+            case .external(let fileURL, let codecName):
+                preparing = true
+                preparingText = "正在用 OmniPlayer 開啟…"
+                #if os(macOS)
+                if await OmniPlayer.open(fileURL) {
+                    model.closeViewer()
+                    return
+                }
+                #endif
+                videoURL = nil
+                segmentDirectory = nil
+                playbackError = "這支影片是 \(codecName)，系統沒有對應的解碼器，也找不到 OmniPlayer。"
+                loadFailed = true
+            case .failed(let message):
+                videoURL = nil
+                segmentDirectory = nil
+                playbackError = message
+                loadFailed = true
+            }
         } else if let cached = model.stills.frame(for: current.id) {
             showStill(cached, id: current.id)
         } else if let image = await decodeStill(current) {
@@ -235,10 +295,11 @@ struct ViewerView: View {
             if Task.isCancelled { return }
             if neighbor.kind == .video {
                 guard neighbor.id == upcoming.first?.id,
-                      let url = await model.library.localFileURL(for: neighbor)
+                      let file = await model.library.localFileURL(for: neighbor),
+                      PlayableVideo.needsPreparation(file) == false
                 else { continue }
                 guard Task.isCancelled == false else { return }
-                model.playback.prepareNext(url: url, assetID: neighbor.id)
+                model.playback.prepareNext(url: file, assetID: neighbor.id)
                 continue
             }
             guard neighbor.kind == .image, model.stills.frame(for: neighbor.id) == nil else { continue }

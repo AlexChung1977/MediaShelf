@@ -2,14 +2,24 @@ import AVFoundation
 import SwiftUI
 import MediaShelfCore
 
+private struct PlaybackSegment {
+    var url: URL
+    var start: Double
+    var duration: Double
+    var item: AVPlayerItem
+}
+
 /// One player for the open video, so entering fullscreen does not start it over.
 @MainActor
 final class PlaybackController {
-    let player = AVPlayer()
+    let player = AVQueuePlayer()
     private var assetID: UUID?
     private var generation = 0
     private var preparedID: UUID?
     private var preparedItem: AVPlayerItem?
+    private var currentURL: URL?
+    private var segments: [PlaybackSegment] = []
+    var expectsMoreSegments = false
 
     func prepareNext(url: URL, assetID: UUID) {
         guard preparedID != assetID else { return }
@@ -23,10 +33,13 @@ final class PlaybackController {
     func open(url: URL, assetID: UUID) -> Int {
         generation += 1
         let token = generation
-        if self.assetID == assetID, player.currentItem != nil {
+        if self.assetID == assetID, self.currentURL == url, player.currentItem != nil {
             return token
         }
         self.assetID = assetID
+        currentURL = url
+        segments = []
+        expectsMoreSegments = false
         let item: AVPlayerItem
         if preparedID == assetID, let preparedItem {
             item = preparedItem
@@ -35,9 +48,79 @@ final class PlaybackController {
         }
         preparedID = nil
         preparedItem = nil
-        player.replaceCurrentItem(with: item)
+        player.removeAllItems()
+        player.insert(item, after: nil)
         player.play()
         return token
+    }
+
+    func beginSegments(assetID: UUID) {
+        guard self.assetID == assetID, segments.isEmpty, let currentURL, let item = player.currentItem else { return }
+        expectsMoreSegments = true
+        segments = [PlaybackSegment(url: currentURL, start: 0, duration: 0, item: item)]
+    }
+
+    func setFirstSegmentDuration(_ duration: Double) {
+        guard segments.isEmpty == false, duration.isFinite, duration > 0 else { return }
+        segments[0].duration = duration
+    }
+
+    func appendSegment(url: URL, start: Double, duration: Double, assetID: UUID) {
+        guard self.assetID == assetID, duration.isFinite, duration > 0 else { return }
+        guard segments.contains(where: { $0.url == url }) == false else { return }
+        let item = AVPlayerItem(url: url)
+        item.preferredForwardBufferDuration = 1
+        let ended = player.currentItem.map { current in
+            let length = current.duration.seconds
+            return length.isFinite && length > 0 && current.currentTime().seconds >= length - 0.2
+        } ?? false
+        segments.append(PlaybackSegment(url: url, start: start, duration: duration, item: item))
+        player.insert(item, after: nil)
+        if player.currentItem == nil || ended {
+            if ended { player.advanceToNextItem() }
+            player.play()
+        }
+    }
+
+    func finishSegments() {
+        expectsMoreSegments = false
+    }
+
+    func globalSeconds() -> Double {
+        guard let item = player.currentItem, let segment = segments.first(where: { $0.item === item }) else {
+            return player.currentTime().seconds
+        }
+        let local = item.currentTime().seconds
+        return segment.start + (local.isFinite ? local : 0)
+    }
+
+    func shouldIgnoreEnd(of item: AVPlayerItem) -> Bool {
+        guard segments.isEmpty == false else { return false }
+        guard let index = segments.firstIndex(where: { $0.item === item }) else { return expectsMoreSegments }
+        return index < segments.count - 1 || expectsMoreSegments
+    }
+
+    func seekGlobal(to seconds: Double) {
+        let ready = segments.filter { $0.duration > 0 }
+        guard let last = ready.last else {
+            player.seek(to: CMTime(seconds: max(0, seconds), preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero)
+            return
+        }
+        let end = last.start + last.duration
+        let target = min(max(0, seconds), max(0, end - 0.05))
+        guard let index = segments.firstIndex(where: { $0.duration > 0 && target >= $0.start && target < $0.start + $0.duration }) else { return }
+        let wasPlaying = player.rate > 0
+        player.pause()
+        player.removeAllItems()
+        for offset in index..<segments.count where segments[offset].duration > 0 {
+            let item = AVPlayerItem(url: segments[offset].url)
+            item.preferredForwardBufferDuration = 1
+            segments[offset].item = item
+            player.insert(item, after: nil)
+        }
+        let local = max(0, target - segments[index].start)
+        player.seek(to: CMTime(seconds: local, preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero)
+        if wasPlaying { player.play() }
     }
 
     func pauseIfOwner(_ token: Int) {
@@ -48,13 +131,18 @@ final class PlaybackController {
     func stop() {
         generation += 1
         assetID = nil
+        currentURL = nil
+        segments = []
+        expectsMoreSegments = false
         player.pause()
-        player.replaceCurrentItem(with: nil)
+        player.removeAllItems()
     }
 }
 
 struct VideoCanvas: View {
     let url: URL
+    var totalSeconds: Double?
+    var segmentDirectory: URL?
     let asset: MediaAsset
     @Binding var headroom: CGFloat
     @Binding var chromeVisible: Bool
@@ -66,35 +154,46 @@ struct VideoCanvas: View {
 
     @State private var playbackToken = 0
     @State private var gesture = PhotoGestureState()
-    @State private var allowsZoom = false
     @State private var currentSeconds = 0.0
     @State private var durationSeconds = 0.0
     @State private var rateBeforeHold: Float = 1
     @State private var playTick = 0
     @State private var singleTap: Task<Void, Never>?
+    @State private var lastTwoFingerTap = Date.distantPast
+    @State private var lastChromeToggle = Date.distantPast
     @State private var isScrubbing = false
-    @State private var transportHeight: CGFloat = 0
     @State private var filmstrip: [CGImage] = []
     @State private var playing = false
+    @State private var rotation: Angle = .zero
+    @State private var liveRotation: Angle = .zero
+    @State private var videoSize: CGSize = .zero
     @EnvironmentObject private var model: AppModel
 
     private var player: AVPlayer { model.playback.player }
 
     var body: some View {
         GeometryReader { geo in
-            ZStack(alignment: .bottom) {
+            ZStack {
                 PlayerLayerView(player: player, headroom: $headroom)
-                    .scaleEffect(allowsZoom ? gesture.scale : 1)
-                    .offset(allowsZoom ? gesture.offset : .zero)
                     .frame(width: geo.size.width, height: geo.size.height)
+                    .scaleEffect(gesture.scale * rotationFit(in: geo.size))
+                    .rotationEffect(rotation + liveRotation)
+                    .offset(gesture.offset)
                     .allowsHitTesting(false)
                 Color.clear
                     .frame(width: geo.size.width, height: geo.size.height)
                     .contentShape(Rectangle())
                     .gesture(magnify(in: geo.size))
+                    .simultaneousGesture(rotate())
                     .simultaneousGesture(drag(in: geo.size))
                     .simultaneousGesture(tap(count: 1))
                     .simultaneousGesture(tap(count: 2))
+                    .modifier(TwoFingerTap {
+                        lastTwoFingerTap = Date()
+                        singleTap?.cancel()
+                        togglePlayback()
+                        playTick += 1
+                    })
                     .modifier(HoldForDoubleSpeed { pressing in
                         if pressing {
                             rateBeforeHold = player.rate
@@ -107,16 +206,19 @@ struct VideoCanvas: View {
                         }
                     })
                 if chromeVisible {
-                    transport(playTick: $playTick)
-                        .background {
-                            GeometryReader { proxy in
-                                Color.clear.preference(key: TransportHeightKey.self, value: proxy.size.height)
-                            }
-                        }
+                    controlPanel(playTick: $playTick)
+                        .padding(.horizontal, 24)
+                        .transition(.opacity.combined(with: .scale(scale: 0.96)))
                         .zIndex(1)
+                    VStack {
+                        Spacer(minLength: 0)
+                        timelineBar
+                    }
+                    .transition(.opacity.combined(with: .move(edge: .bottom)))
+                    .zIndex(1)
                 }
             }
-            .onPreferenceChange(TransportHeightKey.self) { transportHeight = $0 }
+            .animation(.easeOut(duration: 0.18), value: chromeVisible)
             .background {
                 Button(playing ? "暫停" : "播放") {
                     togglePlayback()
@@ -130,43 +232,103 @@ struct VideoCanvas: View {
         .onAppear { playbackToken = model.playback.open(url: url, assetID: asset.id) }
         .onChange(of: asset.id) { _, _ in
             gesture.resetForNewItem()
-            playbackToken = model.playback.open(url: url, assetID: asset.id)
+            rotation = .zero
+            liveRotation = .zero
+            videoSize = .zero
+        }
+        .onChange(of: url) { _, newURL in
+            playbackToken = model.playback.open(url: newURL, assetID: asset.id)
         }
         .onDisappear { model.playback.pauseIfOwner(playbackToken) }
         .task(id: url) {
             filmstrip = []
+            guard segmentDirectory == nil else { return }
+            // Startup reads compete with the poster frames on a slow NAS link.
+            try? await Task.sleep(for: .seconds(4))
+            guard Task.isCancelled == false else { return }
             let frames = await VideoFilmstrip.make(url: url)
             guard Task.isCancelled == false else { return }
             filmstrip = frames
+        }
+        .task(id: segmentDirectory) {
+            await followSegments()
         }
         .task(id: "\(asset.id)-\(autoplay)") {
             let center = NotificationCenter.default
             let name = Notification.Name.AVPlayerItemDidPlayToEndTime
             for await note in center.notifications(named: name) {
                 guard autoplay else { continue }
-                guard let item = note.object as? AVPlayerItem, item == player.currentItem else { continue }
+                guard let item = note.object as? AVPlayerItem else { continue }
+                if model.playback.shouldIgnoreEnd(of: item) { continue }
+                guard item == player.currentItem else { continue }
                 advanceIfPossible()
             }
         }
         .task {
             while Task.isCancelled == false {
                 try? await Task.sleep(for: .milliseconds(250))
-                let item = player.currentItem
-                let seconds = item?.currentTime().seconds ?? 0
-                if isScrubbing == false, seconds.isFinite { currentSeconds = seconds }
-                let duration = item?.duration.seconds ?? asset.durationSeconds ?? 0
-                if duration.isFinite, duration > 0 { durationSeconds = duration }
-                playing = player.timeControlStatus != .paused
-                allowsZoom = playing == false
-                if allowsZoom == false, gesture.scale != 1 {
-                    gesture.resetForNewItem()
+                if let totalSeconds, totalSeconds > 0 {
+                    if isScrubbing == false { currentSeconds = model.playback.globalSeconds() }
+                    durationSeconds = totalSeconds
+                } else {
+                    let item = player.currentItem
+                    let seconds = item?.currentTime().seconds ?? 0
+                    if isScrubbing == false, seconds.isFinite { currentSeconds = seconds }
+                    let duration = item?.duration.seconds ?? asset.durationSeconds ?? 0
+                    if duration.isFinite, duration > 0 { durationSeconds = duration }
                 }
+                playing = player.timeControlStatus != .paused
+                let size = player.currentItem?.presentationSize ?? .zero
+                if size.width > 0, size.height > 0, size != videoSize { videoSize = size }
             }
         }
     }
 
-    private func transport(playTick: Binding<Int>) -> some View {
-        VStack(spacing: 8) {
+    private func controlPanel(playTick: Binding<Int>) -> some View {
+        VStack(spacing: 14) {
+            HStack(spacing: 18) {
+                panelButton("上一部影片", systemImage: "backward.end.fill", size: 20, enabled: hasNeighbor(-1)) {
+                    goToNeighbor(-1)
+                }
+                panelButton("倒退 10 秒", systemImage: "gobackward.10", size: 22) {
+                    seek(by: -10)
+                    onSignal(.zoom)
+                    onRevealChrome()
+                }
+                panelButton(playing ? "暫停" : "播放", systemImage: playing ? "pause.fill" : "play.fill", size: 34) {
+                    togglePlayback()
+                    playTick.wrappedValue += 1
+                }
+                .modifier(PressFeedback(tick: playTick.wrappedValue))
+                panelButton("快轉 10 秒", systemImage: "goforward.10", size: 22) {
+                    seek(by: 10)
+                    onSignal(.zoom)
+                    onRevealChrome()
+                }
+                panelButton("下一部影片", systemImage: "forward.end.fill", size: 20, enabled: hasNeighbor(1)) {
+                    goToNeighbor(1)
+                }
+            }
+        }
+        .padding(.horizontal, 22)
+        .padding(.vertical, 18)
+        .background {
+            RoundedRectangle(cornerRadius: 26, style: .continuous)
+                .fill(.ultraThinMaterial)
+                .opacity(0.75)
+            RoundedRectangle(cornerRadius: 26, style: .continuous)
+                .fill(.black.opacity(0.28))
+        }
+        .overlay {
+            RoundedRectangle(cornerRadius: 26, style: .continuous)
+                .strokeBorder(.white.opacity(0.12), lineWidth: 1)
+        }
+        .environment(\.colorScheme, .dark)
+        .contentShape(RoundedRectangle(cornerRadius: 26, style: .continuous))
+    }
+
+    private var timelineBar: some View {
+        VStack(spacing: 10) {
             if filmstrip.isEmpty == false {
                 filmstripBar
             }
@@ -179,33 +341,86 @@ struct VideoCanvas: View {
                 tint: .white,
                 label: "時間軸",
                 valueText: timeLabel,
-                onEditingChanged: { isScrubbing = $0 }
+                onEditingChanged: { editing in
+                    isScrubbing = editing
+                    onRevealChrome()
+                }
             )
-            HStack(spacing: 16) {
-                chromeButton("倒退 10 秒", systemImage: "gobackward.10") {
-                    seek(by: -10)
-                    onSignal(.zoom)
-                }
-                chromeButton(playing ? "暫停" : "播放", systemImage: playing ? "pause.fill" : "play.fill") {
-                    togglePlayback()
-                    playTick.wrappedValue += 1
-                }
-                .modifier(PressFeedback(tick: playTick.wrappedValue))
-                chromeButton("快轉 10 秒", systemImage: "goforward.10") {
-                    seek(by: 10)
-                    onSignal(.zoom)
-                }
+            HStack(spacing: 12) {
                 Text(timeLabel)
                     .font(.caption.monospacedDigit())
-                    .foregroundStyle(.white)
+                    .foregroundStyle(.white.opacity(0.9))
+                Spacer(minLength: 0)
+                if rotation.degrees.truncatingRemainder(dividingBy: 360) != 0 {
+                    chromeButton("轉正", systemImage: "rotate.left") {
+                        withAnimation(.spring(duration: 0.3)) { rotation = .zero }
+                        onRevealChrome()
+                    }
+                }
                 fullScreenButton
             }
         }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 8)
+        .padding(.horizontal, 20)
+        .padding(.top, 14)
+        .padding(.bottom, 12)
         .frame(maxWidth: .infinity)
-        .background(.black.opacity(0.55))
+        .background {
+            LinearGradient(
+                colors: [.black.opacity(0), .black.opacity(0.55), .black.opacity(0.75)],
+                startPoint: .top,
+                endPoint: .bottom
+            )
+        }
+        .environment(\.colorScheme, .dark)
         .contentShape(Rectangle())
+    }
+
+    private func panelButton(
+        _ title: String,
+        systemImage: String,
+        size: CGFloat,
+        enabled: Bool = true,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            Image(systemName: systemImage)
+                .font(.system(size: size, weight: .semibold))
+                .foregroundStyle(.white)
+                .frame(width: size + 30, height: size + 30)
+                .background(Circle().fill(.white.opacity(size > 30 ? 0.18 : 0.08)))
+                .contentShape(Circle())
+        }
+        .buttonStyle(.plain)
+        .disabled(enabled == false)
+        .opacity(enabled ? 1 : 0.35)
+        .accessibilityLabel(title)
+    }
+
+    private func hasNeighbor(_ delta: Int) -> Bool {
+        let items = model.visibleAssets
+        guard let index = items.firstIndex(where: { $0.id == asset.id }) else { return false }
+        return items.indices.contains(index + delta)
+    }
+
+    private func goToNeighbor(_ delta: Int) {
+        guard hasNeighbor(delta) else {
+            onSignal(.boundary)
+            return
+        }
+        player.pause()
+        gesture.resetForNewItem()
+        onSignal(.page(delta))
+        onPage(delta)
+    }
+
+    /// Quarter turns swap width and height, so the picture shrinks to stay on screen.
+    private func rotationFit(in container: CGSize) -> CGFloat {
+        let quarter = Int((rotation.degrees / 90).rounded())
+        guard quarter % 2 != 0, videoSize.width > 0, videoSize.height > 0,
+              container.width > 0, container.height > 0 else { return 1 }
+        let fit = min(container.width / videoSize.width, container.height / videoSize.height)
+        let shown = CGSize(width: videoSize.width * fit, height: videoSize.height * fit)
+        return min(container.width / shown.height, container.height / shown.width)
     }
 
     private var filmstripBar: some View {
@@ -245,6 +460,7 @@ struct VideoCanvas: View {
         guard count > 0, durationSeconds > 0 else { return }
         let seconds = durationSeconds * (Double(index) + 0.5) / Double(count)
         seek(to: min(seconds, max(0, durationSeconds - 0.05)))
+        onRevealChrome()
     }
 
     private func togglePlayback() {
@@ -285,9 +501,58 @@ struct VideoCanvas: View {
     }
 
     private func seek(to seconds: Double) {
-        let time = CMTime(seconds: seconds, preferredTimescale: 600)
-        player.seek(to: time, toleranceBefore: .zero, toleranceAfter: .zero)
+        if segmentDirectory != nil {
+            model.playback.seekGlobal(to: seconds)
+        } else {
+            let time = CMTime(seconds: seconds, preferredTimescale: 600)
+            player.seek(to: time, toleranceBefore: .zero, toleranceAfter: .zero)
+        }
         currentSeconds = seconds
+    }
+
+    private func followSegments() async {
+        guard let directory = segmentDirectory else { return }
+        model.playback.beginSegments(assetID: asset.id)
+        var cursor = 0.0
+        var queued: Set<String> = [url.lastPathComponent]
+        var measuredFirst = false
+        while Task.isCancelled == false {
+            model.playback.beginSegments(assetID: asset.id)
+            let names = (try? FileManager.default.contentsOfDirectory(atPath: directory.path)) ?? []
+            let segs = names.filter { $0.hasPrefix("seg-") && $0.hasSuffix(".mp4") }.sorted()
+            let done = names.contains("done")
+            if measuredFirst == false, segs.isEmpty == false, done || segs.count > 1 {
+                let duration = await mediaDuration(directory.appendingPathComponent(segs[0]))
+                if duration > 0, model.playback.expectsMoreSegments {
+                    model.playback.setFirstSegmentDuration(duration)
+                    cursor = duration
+                    measuredFirst = true
+                }
+            }
+            if measuredFirst {
+                for (index, name) in segs.enumerated() where index > 0 && queued.contains(name) == false {
+                    let last = index == segs.count - 1
+                    if last && done == false { continue }
+                    let file = directory.appendingPathComponent(name)
+                    let duration = await mediaDuration(file)
+                    guard duration > 0 else { continue }
+                    model.playback.appendSegment(url: file, start: cursor, duration: duration, assetID: asset.id)
+                    cursor += duration
+                    queued.insert(name)
+                }
+            }
+            if done {
+                model.playback.finishSegments()
+                return
+            }
+            try? await Task.sleep(for: .milliseconds(250))
+        }
+    }
+
+    private func mediaDuration(_ url: URL) async -> Double {
+        let asset = AVURLAsset(url: url)
+        let seconds = (try? await asset.load(.duration)).map { CMTimeGetSeconds($0) } ?? 0
+        return seconds.isFinite ? seconds : 0
     }
 
     private func format(_ seconds: Double) -> String {
@@ -296,15 +561,8 @@ struct VideoCanvas: View {
         return String(format: "%d:%02d", total / 60, total % 60)
     }
 
-    private func dragStartsOnTransport(_ start: CGPoint, in container: CGSize) -> Bool {
-        guard chromeVisible else { return false }
-        let band = transportHeight > 1 ? transportHeight : 88
-        return start.y >= container.height - band
-    }
-
     private func magnify(in container: CGSize) -> some Gesture {
         makeMagnify().onChanged { value in
-            guard allowsZoom else { return }
             if let signal = gesture.pinchChanged(
                 magnification: value.magnification,
                 anchor: value.startLocation,
@@ -314,19 +572,34 @@ struct VideoCanvas: View {
             }
         }
         .onEnded { _ in
-            guard allowsZoom else { return }
-            gesture.pinchEnded()
-            gesture.clampOffset(container: container)
+            withAnimation(.spring(duration: 0.25)) {
+                gesture.pinchEnded()
+                gesture.clampOffset(container: container)
+            }
+        }
+    }
+
+    private func rotate() -> some Gesture {
+        makeRotate().onChanged { value in
+            liveRotation = value.rotation
+        }
+        .onEnded { value in
+            withAnimation(.spring(duration: 0.3)) {
+                if abs(value.rotation.degrees) >= 25 {
+                    let total = rotation.degrees + value.rotation.degrees
+                    rotation = .degrees((total / 90).rounded() * 90)
+                }
+                liveRotation = .zero
+            }
+            onSignal(.zoom)
         }
     }
 
     private func drag(in container: CGSize) -> some Gesture {
         makeDrag().onChanged { value in
-            if dragStartsOnTransport(value.startLocation, in: container) { return }
             gesture.dragChanged(translation: value.translation)
         }
         .onEnded { value in
-            if dragStartsOnTransport(value.startLocation, in: container) { return }
             if let signal = gesture.dragEnded(translation: value.translation, velocity: value.velocity) {
                 onSignal(signal)
                 switch signal {
@@ -341,7 +614,9 @@ struct VideoCanvas: View {
                     break
                 }
             } else {
-                gesture.clampOffset(container: container)
+                withAnimation(.spring(duration: 0.25)) {
+                    gesture.clampOffset(container: container)
+                }
             }
         }
     }
@@ -350,16 +625,31 @@ struct VideoCanvas: View {
         makeTap(count: count).onEnded { _ in
             if count == 2 {
                 singleTap?.cancel()
-                model.togglePlayerFullScreen()
+                togglePlayback()
+                playTick += 1
             } else {
                 singleTap?.cancel()
                 singleTap = Task {
-                    try? await Task.sleep(for: .milliseconds(230))
+                    try? await Task.sleep(for: .milliseconds(260))
                     guard Task.isCancelled == false else { return }
-                    togglePlayback()
+                    guard Date().timeIntervalSince(lastTwoFingerTap) > 0.5 else { return }
+                    guard Date().timeIntervalSince(lastChromeToggle) > 0.6 else { return }
+                    lastChromeToggle = Date()
+                    if chromeVisible {
+                        chromeVisible = false
+                    } else {
+                        onRevealChrome()
+                    }
                 }
             }
         }
+    }
+
+    private func makeRotate() -> RotateGesture {
+        if #available(macOS 27, iOS 27, *) {
+            return RotateGesture(inputKinds: [.directTouch, .indirectTouch, .pointer, .pencil])
+        }
+        return RotateGesture()
     }
 
     private func makeMagnify() -> MagnifyGesture {
@@ -409,13 +699,6 @@ private enum VideoFilmstrip {
     }
 }
 
-private struct TransportHeightKey: PreferenceKey {
-    static var defaultValue: CGFloat = 0
-    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
-        value = max(value, nextValue())
-    }
-}
-
 struct PressFeedback: ViewModifier {
     var tick: Int
 
@@ -444,8 +727,10 @@ func chromeButton(_ title: String, systemImage: String, action: @escaping () -> 
     }
 }
 
+/// Speeds up only after the hold completes, so a quick tap never touches the rate.
 private struct HoldForDoubleSpeed: ViewModifier {
     var pressingChanged: (Bool) -> Void
+    @State private var engaged = false
 
     init(_ pressingChanged: @escaping (Bool) -> Void) {
         self.pressingChanged = pressingChanged
@@ -454,20 +739,31 @@ private struct HoldForDoubleSpeed: ViewModifier {
     func body(content: Content) -> some View {
         if #available(macOS 27, iOS 27, *) {
             content.onLongPressGesture(
-                minimumDuration: 0.25,
-                maximumDistance: 48,
+                minimumDuration: 0.35,
+                maximumDistance: 10,
                 inputKinds: [.directTouch, .indirectTouch, .pointer, .pencil],
-                perform: {},
-                onPressingChanged: pressingChanged
+                perform: engage,
+                onPressingChanged: released
             )
         } else {
             content.onLongPressGesture(
-                minimumDuration: 0.25,
-                maximumDistance: 48,
-                perform: {},
-                onPressingChanged: pressingChanged
+                minimumDuration: 0.35,
+                maximumDistance: 10,
+                perform: engage,
+                onPressingChanged: released
             )
         }
+    }
+
+    private func engage() {
+        engaged = true
+        pressingChanged(true)
+    }
+
+    private func released(_ pressing: Bool) {
+        guard pressing == false, engaged else { return }
+        engaged = false
+        pressingChanged(false)
     }
 }
 
@@ -507,6 +803,7 @@ private final class PlayerNSView: NSView {
         wantsLayer = true
         layer?.backgroundColor = NSColor.black.cgColor
         layer?.wantsExtendedDynamicRangeContent = true
+        playerLayer.wantsExtendedDynamicRangeContent = true
         playerLayer.videoGravity = .resizeAspect
         layer?.addSublayer(playerLayer)
     }
@@ -526,6 +823,7 @@ private final class PlayerNSView: NSView {
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
         layer?.wantsExtendedDynamicRangeContent = true
+        playerLayer.wantsExtendedDynamicRangeContent = true
         reportHeadroom()
     }
 }
@@ -561,6 +859,7 @@ private final class PlayerUIView: UIView {
         super.init(frame: frame)
         layer.backgroundColor = UIColor.black.cgColor
         layer.wantsExtendedDynamicRangeContent = true
+        playerLayer.wantsExtendedDynamicRangeContent = true
         playerLayer.videoGravity = .resizeAspect
         layer.addSublayer(playerLayer)
     }

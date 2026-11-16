@@ -221,11 +221,11 @@ public enum MediaShelfError: Error, Sendable, LocalizedError {
         switch self {
         case .invalidURI(let value): return "Invalid URI: \(value)"
         case .notConnected: return "Source is not connected"
-        case .unsupported(let value): return "Unsupported: \(value)"
+        case .unsupported(let value): return value
         case .io(let value): return value
-        case .authFailed: return "Authentication failed"
-        case .notFound(let value): return "Not found: \(value)"
-        case .database(let value): return "Database error: \(value)"
+        case .authFailed: return "帳號或密碼不正確"
+        case .notFound(let value): return "找不到：\(value)"
+        case .database(let value): return "資料庫錯誤：\(value)"
         }
     }
 }

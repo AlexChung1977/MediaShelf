@@ -2,7 +2,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-BIN_DIR="$(swift build --product MediaShelf --show-bin-path)"
+BIN_DIR="$(swift build -c release --product MediaShelf --show-bin-path)"
 APP="$HOME/Applications/MediaShelf.app"
 
 rm -rf "$APP"

@@ -37,6 +37,7 @@ struct MediaShelfApp: App {
                     // background process unless it asks to become a regular app.
                     NSApplication.shared.setActivationPolicy(.regular)
                     NSApplication.shared.activate()
+                    _ = PlayableVideo.vp9HardwareDecode
                     FinderOpenBridge.model = model
                     var incoming = FinderOpenBridge.queued
                     FinderOpenBridge.queued.removeAll()

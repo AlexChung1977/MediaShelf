@@ -26,6 +26,12 @@
 	<string>14.0</string>
 	<key>NSHighResolutionCapable</key>
 	<true/>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>MediaShelf 需要在區網尋找 NAS，並掛載 SMB 共享資料夾。</string>
+	<key>NSBonjourServices</key>
+	<array>
+		<string>_smb._tcp</string>
+	</array>
 	<key>CFBundleDocumentTypes</key>
 	<array>
 		<dict>
@@ -50,6 +56,8 @@
 			<key>LSItemContentTypes</key>
 			<array>
 				<string>public.movie</string>
+				<string>org.matroska.mkv</string>
+				<string>public.matroska</string>
 			</array>
 		</dict>
 	</array>

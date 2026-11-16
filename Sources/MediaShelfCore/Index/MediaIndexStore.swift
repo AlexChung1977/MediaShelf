@@ -136,6 +136,17 @@ public actor MediaIndexStore {
         }
     }
 
+    public func removeAsset(id: UUID) -> [String] {
+        assets.removeValue(forKey: id)
+        let paths = thumbs.values.compactMap { record -> String? in
+            guard record.assetId == id else { return nil }
+            return record.filePath
+        }
+        thumbs = thumbs.filter { $0.value.assetId != id }
+        forgetAsset(id)
+        return paths
+    }
+
     // MARK: Favorites
 
     public func favoriteIDs() -> [UUID] {

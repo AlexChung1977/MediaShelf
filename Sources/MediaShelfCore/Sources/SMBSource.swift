@@ -49,13 +49,25 @@ public actor SMBSource: MediaSource {
     public init(
         config: MediaSourceConfig,
         credentials: CredentialStore,
-        transport: SMBTransport = SimulatedSMBTransport.shared
+        transport: SMBTransport? = nil
     ) {
         self.config = config
         self.credentials = credentials
-        self.transport = transport
-        self.location = (try? SMBLocation.parse(uri: config.rootURI))
+        let location = (try? SMBLocation.parse(uri: config.rootURI))
             ?? SMBLocation(host: "invalid", share: "invalid")
+        self.location = location
+        #if os(macOS)
+        // `nas.local` is the in-memory demo share used by tests and first-run UX.
+        if let transport {
+            self.transport = transport
+        } else if location.host.lowercased() == "nas.local" {
+            self.transport = SimulatedSMBTransport.shared
+        } else {
+            self.transport = MountedSMBTransport()
+        }
+        #else
+        self.transport = transport ?? SimulatedSMBTransport.shared
+        #endif
     }
 
     public var connectionState: ConnectionState { state }
@@ -108,6 +120,20 @@ public actor SMBSource: MediaSource {
     public func readData(at relativePath: String, maxBytes: Int?) async throws -> Data {
         try ensureOnline()
         return try await transport.readFile(path: joinedPath(relativePath), maxBytes: maxBytes)
+    }
+
+    public func localFileURL(at relativePath: String) async -> URL? {
+        #if os(macOS)
+        guard state == .online || state == .degraded else { return nil }
+        let root = URL(fileURLWithPath: "/Volumes/\(location.share)", isDirectory: true)
+        guard FileManager.default.fileExists(atPath: root.path) else { return nil }
+        let path = joinedPath(relativePath)
+        let url = path.isEmpty ? root : root.appendingPathComponent(path)
+        guard FileManager.default.fileExists(atPath: url.path) else { return nil }
+        return url
+        #else
+        return nil
+        #endif
     }
 
     private func joinedPath(_ relativePath: String) -> String {
