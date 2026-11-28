@@ -134,6 +134,12 @@ public struct MediaAsset: Identifiable, Codable, Sendable, Equatable {
         self.hdrKind = hdrKind
         self.colorPrimaries = colorPrimaries
     }
+
+    /// File size for captions, for example "129.5 MB". Empty when the size was never recorded.
+    public var formattedByteSize: String? {
+        guard byteSize > 0 else { return nil }
+        return ByteCountFormatter.string(fromByteCount: byteSize, countStyle: .file)
+    }
 }
 
 public struct FavoriteCategory: Identifiable, Codable, Sendable, Equatable {
@@ -199,11 +205,18 @@ public struct DirectoryEntry: Identifiable, Sendable, Equatable {
 public struct ScanProgress: Sendable, Equatable {
     public var scannedFiles: Int
     public var discoveredAssets: Int
+    public var removedAssets: Int
     public var currentPath: String?
 
-    public init(scannedFiles: Int = 0, discoveredAssets: Int = 0, currentPath: String? = nil) {
+    public init(
+        scannedFiles: Int = 0,
+        discoveredAssets: Int = 0,
+        removedAssets: Int = 0,
+        currentPath: String? = nil
+    ) {
         self.scannedFiles = scannedFiles
         self.discoveredAssets = discoveredAssets
+        self.removedAssets = removedAssets
         self.currentPath = currentPath
     }
 }
@@ -235,7 +248,7 @@ public enum MediaKindDetector {
         "jpg", "jpeg", "png", "gif", "webp", "heic", "heif", "tif", "tiff", "bmp", "raw", "dng",
     ]
     private static let videoExtensions: Set<String> = [
-        "mp4", "mov", "m4v", "mkv", "avi", "webm", "mts", "m2ts", "mpg", "mpeg",
+        "mp4", "mov", "qt", "m4v", "mkv", "avi", "webm", "mts", "m2ts", "mpg", "mpeg", "3gp", "3g2",
     ]
 
     public static func detect(fileName: String) -> MediaKind {

@@ -32,26 +32,7 @@ public actor LocalFolderSource: MediaSource {
 
     public func listDirectory(at relativePath: String) async throws -> [DirectoryEntry] {
         try ensureOnline()
-        let dir = resolve(relativePath)
-        let fm = FileManager.default
-        let names = try fm.contentsOfDirectory(atPath: dir.path)
-        return names.sorted().compactMap { name -> DirectoryEntry? in
-            if name.hasPrefix(".") { return nil }
-            let child = dir.appendingPathComponent(name)
-            var isDirectory: ObjCBool = false
-            guard fm.fileExists(atPath: child.path, isDirectory: &isDirectory) else { return nil }
-            let attrs = try? fm.attributesOfItem(atPath: child.path)
-            let size = (attrs?[.size] as? NSNumber)?.int64Value
-            let modified = attrs?[.modificationDate] as? Date
-            let rel = relativePath.isEmpty ? name : (relativePath as NSString).appendingPathComponent(name)
-            return DirectoryEntry(
-                name: name,
-                path: rel,
-                isDirectory: isDirectory.boolValue,
-                byteSize: isDirectory.boolValue ? nil : size,
-                modifiedAt: modified
-            )
-        }
+        return try DirectoryListing.entries(at: resolve(relativePath), relativeRoot: relativePath)
     }
 
     public func localFileURL(at relativePath: String) async -> URL? {

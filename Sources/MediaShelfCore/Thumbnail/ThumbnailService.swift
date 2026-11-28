@@ -24,6 +24,8 @@ public actor ThumbnailService {
     private let cacheDirectory: URL
     private let generator: ThumbnailGenerator
     private var isRunning = false
+    /// Assets whose poster record changed since the last `takeUpdatedAssetIDs()`.
+    private var updatedAssetIDs = Set<UUID>()
 
     public init(
         index: MediaIndexStore,
@@ -37,7 +39,7 @@ public actor ThumbnailService {
 
     public func enqueueVisible(assetIds: [UUID]) async {
         for assetId in assetIds {
-            for variant in [ThumbVariant.grid, .tiny] {
+            for variant in [ThumbVariant.grid] {
                 if await index.thumb(assetId: assetId, variant: variant) == nil {
                     await index.upsertThumb(ThumbRecord(assetId: assetId, variant: variant, status: .pending))
                 }
@@ -51,21 +53,57 @@ public actor ThumbnailService {
     ) async {
         let videos = await index.assets(kind: .video)
         for asset in videos {
-            guard let source = await sourceProvider(asset.sourceId),
-                  await source.localFileURL(at: asset.relativePath) != nil
-            else { continue }
-            for variant in [ThumbVariant.grid, ThumbVariant.tiny] {
-                guard var record = await index.thumb(assetId: asset.id, variant: variant) else {
+            for variant in [ThumbVariant.grid] {
+                let existing = await index.thumb(assetId: asset.id, variant: variant)
+                // Settle healthy and permanently failed posters from the local index alone.
+                // Asking the source first would stat every video on the NAS on each launch.
+                if let existing, existing.status == .failed || posterFileIsJPEG(existing) { continue }
+                guard let source = await sourceProvider(asset.sourceId),
+                      await source.localFileURL(at: asset.relativePath) != nil
+                else { continue }
+                guard var record = existing else {
                     await index.upsertThumb(ThumbRecord(assetId: asset.id, variant: variant, status: .pending))
                     continue
                 }
-                if posterFileIsJPEG(record) { continue }
                 record.status = .pending
                 record.filePath = nil
                 record.updatedAt = Date()
                 await index.upsertThumb(record)
             }
         }
+    }
+
+    /// One-shot: drop near-black / near-white video posters so a better frame can be picked.
+    @discardableResult
+    public func requeueBlankVideoPosters(
+        sourceProvider: @escaping @Sendable (UUID) async -> (any MediaSource)?
+    ) async -> Int {
+        var count = 0
+        let videos = await index.assets(kind: .video)
+        for asset in videos {
+            guard let source = await sourceProvider(asset.sourceId),
+                  await source.localFileURL(at: asset.relativePath) != nil
+            else { continue }
+            for variant in [ThumbVariant.grid] {
+                guard var record = await index.thumb(assetId: asset.id, variant: variant),
+                      record.status == .ready,
+                      let path = record.filePath,
+                      path.lowercased().hasSuffix(".jpg"),
+                      let data = try? Data(contentsOf: URL(fileURLWithPath: path), options: [.mappedIfSafe]),
+                      MediaImaging.posterJPEGIsMostlyBlank(data)
+                else { continue }
+                try? FileManager.default.removeItem(atPath: path)
+                record.status = .pending
+                record.filePath = nil
+                record.updatedAt = Date()
+                await index.upsertThumb(record)
+                count += 1
+            }
+        }
+        if count > 0 {
+            await index.scheduleSave()
+        }
+        return count
     }
 
     @discardableResult
@@ -128,7 +166,7 @@ public actor ThumbnailService {
             }
         }
         if updated > 0 {
-            try? await index.save()
+            await index.scheduleSave()
         }
         return updated
     }
@@ -139,7 +177,52 @@ public actor ThumbnailService {
         next.filePath = filePath
         next.updatedAt = Date()
         await index.upsertThumb(next)
+        updatedAssetIDs.insert(record.assetId)
         return 1
+    }
+
+    /// Returns the assets whose posters changed since the last call, so the UI can refresh just those.
+    public func takeUpdatedAssetIDs() -> [UUID] {
+        defer { updatedAssetIDs.removeAll() }
+        return Array(updatedAssetIDs)
+    }
+
+    /// Deletes on-disk thumb files for an asset (recorded paths + conventional names).
+    public func purgeFiles(assetId: UUID, recordedPaths: [String] = []) {
+        var paths = Set(recordedPaths)
+        for variant in [ThumbVariant.grid, ThumbVariant.tiny] {
+            for ext in ["jpg", "thumb"] {
+                paths.insert(
+                    cacheDirectory
+                        .appendingPathComponent("\(assetId.uuidString)_\(variant.rawValue).\(ext)")
+                        .path
+                )
+            }
+        }
+        for path in paths {
+            try? FileManager.default.removeItem(atPath: path)
+        }
+    }
+
+    /// Removes thumb files whose asset id is no longer in the library.
+    @discardableResult
+    public func purgeOrphanFiles(knownAssetIDs: Set<UUID>) -> Int {
+        let fm = FileManager.default
+        guard let files = try? fm.contentsOfDirectory(at: cacheDirectory, includingPropertiesForKeys: nil) else {
+            return 0
+        }
+        var removed = 0
+        for file in files {
+            let name = file.deletingPathExtension().lastPathComponent
+            // Files are named `<uuid>_<variant>`.
+            guard let underscore = name.lastIndex(of: "_") else { continue }
+            let idPart = String(name[..<underscore])
+            guard let assetId = UUID(uuidString: idPart) else { continue }
+            if knownAssetIDs.contains(assetId) { continue }
+            try? fm.removeItem(at: file)
+            removed += 1
+        }
+        return removed
     }
 
     private func write(_ data: Data, assetID: UUID, variant: ThumbVariant) throws -> String {

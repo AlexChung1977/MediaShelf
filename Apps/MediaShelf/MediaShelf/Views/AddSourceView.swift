@@ -10,8 +10,8 @@ struct AddSourceView: View {
     @Environment(\.dismiss) private var dismiss
 
     @State private var name = ""
-    @State private var kind: SourceKind = .smb
-    @State private var rootURI = "smb://nas.local/media"
+    @State private var kind: SourceKind = .localFolder
+    @State private var rootURI = ""
     @State private var username = ""
     @State private var password = ""
     @State private var pickingFolder = false
@@ -106,15 +106,12 @@ struct AddSourceView: View {
             .onChange(of: kind) { _, newValue in
                 switch newValue {
                 case .smb:
-                    if rootURI.hasPrefix("http") || rootURI.hasPrefix("/") {
-                        rootURI = "smb://nas.local/media"
+                    if rootURI.hasPrefix("http") || rootURI.hasPrefix("/") || rootURI.isEmpty {
+                        rootURI = "smb://host/share"
                     }
                 case .webdav:
-                    if rootURI.hasPrefix("smb:") || (!rootURI.hasPrefix("http") && !rootURI.isEmpty && kind == .webdav) {
-                        rootURI = "https://nas.example.com/webdav/media"
-                    }
-                    if !rootURI.hasPrefix("http") {
-                        rootURI = "https://nas.example.com/webdav/media"
+                    if rootURI.hasPrefix("smb:") || rootURI.hasPrefix("/") || rootURI.isEmpty || !rootURI.hasPrefix("http") {
+                        rootURI = "https://host/webdav/path"
                     }
                 case .localFolder:
                     rootURI = ""
@@ -172,9 +169,9 @@ struct AddSourceView: View {
     private var helpText: String {
         switch kind {
         case .localFolder:
-            return "選擇要掃描的資料夾。新增後再按「連線」與「掃描」。"
+            return "請先在 Finder 掛好 NAS，再選 /Volumes/... 資料夾。新增後按「連線」與「掃描」。"
         case .smb:
-            return "家用區網建議使用 SMB。初版內建模擬 transport，接上 AMSMB2 後即可打真 NAS。"
+            return "較少用。建議改用本機資料夾指向已掛載的 /Volumes/分享名稱，速度比較穩。"
         case .webdav:
             return "外出備援。請優先 HTTPS WebDAV；外網不建議裸奔 SMB。"
         }

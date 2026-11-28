@@ -25,7 +25,8 @@ public actor MediaIndexer {
             onProgress: onProgress
         )
 
-        await index.removeMissingAssets(sourceId: source.config.id, keepingPaths: keptPaths)
+        let removed = await index.removeMissingAssets(sourceId: source.config.id, keepingPaths: keptPaths)
+        progress.removedAssets = removed.count
 
         var config = source.config
         config.lastScanAt = Date()
@@ -39,6 +40,8 @@ public actor MediaIndexer {
     public func importEntries(source: any MediaSource, entries: [DirectoryEntry]) async throws -> Int {
         var discovered = 0
         for entry in entries where entry.isDirectory == false {
+            // The user moved to another folder or source; stop adding items nobody is looking at.
+            if Task.isCancelled { break }
             let kind = MediaKindDetector.detect(fileName: entry.name)
             guard kind != .unknown else { continue }
             if await index.findAsset(sourceId: source.config.id, relativePath: entry.path) != nil {
@@ -57,7 +60,7 @@ public actor MediaIndexer {
             discovered += 1
         }
         if discovered > 0 {
-            try await index.save()
+            await index.scheduleSave()
         }
         return discovered
     }

@@ -7,6 +7,7 @@ enum FFmpegFrames {
         guard let ffmpeg = tool("ffmpeg") else { return nil }
         let duration = durationSeconds(url: url)
         let edge = max(1, maxEdge)
+        var fallback: Data?
         for seconds in posterTimes(duration: duration) {
             let data = output(ffmpeg, arguments: [
                 "-hide_banner", "-loglevel", "error", "-nostdin",
@@ -17,9 +18,14 @@ enum FFmpegFrames {
                 "-q:v", "4",
                 "-f", "image2pipe", "-c:v", "mjpeg", "-"
             ])
-            if let data, data.starts(with: [0xFF, 0xD8]) { return data }
+            guard let data, data.starts(with: [0xFF, 0xD8]) else { continue }
+            if MediaImaging.posterJPEGIsMostlyBlank(data) {
+                if fallback == nil { fallback = data }
+                continue
+            }
+            return data
         }
-        return nil
+        return fallback
     }
 
     static func durationSeconds(url: URL) -> Double? {
@@ -36,7 +42,15 @@ enum FFmpegFrames {
 
     private static func posterTimes(duration: Double?) -> [Double] {
         guard let duration, duration > 0.5 else { return [0] }
-        return [min(1, duration * 0.5), min(duration * 0.1, duration - 0.1), 0]
+        let end = max(duration - 0.1, 0)
+        return [
+            min(max(duration * 0.25, 0.5), end),
+            min(1, end),
+            min(duration * 0.1, end),
+            min(3, end),
+            min(duration * 0.5, end),
+            0,
+        ]
     }
 
     private static func tool(_ name: String) -> URL? {

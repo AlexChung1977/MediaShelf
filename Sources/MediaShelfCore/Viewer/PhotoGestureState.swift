@@ -155,6 +155,16 @@ public struct PhotoGestureState: Equatable, Sendable {
         self = PhotoGestureState()
     }
 
+    /// The offset is stored in absolute points, so a window resize (e.g. entering full screen)
+    /// must re-fit it to the new container or the picture drifts off-center.
+    public mutating func containerResized(to container: CGSize) {
+        if scale <= Self.minimumScale {
+            offset = .zero
+        } else {
+            clampOffset(container: container)
+        }
+    }
+
     public mutating func clampOffset(container: CGSize) {
         guard scale > Self.minimumScale, container.width > 1, container.height > 1 else { return }
         let limitX = container.width * (scale - 1) / 2

@@ -26,8 +26,20 @@
 	<string>14.0</string>
 	<key>NSHighResolutionCapable</key>
 	<true/>
+	<key>LSApplicationCategoryType</key>
+	<string>public.app-category.photography</string>
+	<key>CFBundleSupportedPlatforms</key>
+	<array>
+		<string>MacOSX</string>
+	</array>
+	<key>NSPrincipalClass</key>
+	<string>NSApplication</string>
 	<key>NSLocalNetworkUsageDescription</key>
-	<string>MediaShelf 需要在區網尋找 NAS，並掛載 SMB 共享資料夾。</string>
+	<string>MediaShelf 需要在區網尋找並掛載 NAS / SMB 共享資料夾。</string>
+	<key>NSScreenCaptureUsageDescription</key>
+	<string>擷取功能需要螢幕錄製權限，才能錄下你正在播放的畫面與系統音訊。不會用來監視其他 App。</string>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>只有在你勾選「麥克風」時，擷取功能才會錄製麥克風。</string>
 	<key>NSBonjourServices</key>
 	<array>
 		<string>_smb._tcp</string>
@@ -53,9 +65,25 @@
 			<string>Viewer</string>
 			<key>LSHandlerRank</key>
 			<string>Alternate</string>
+			<key>CFBundleTypeExtensions</key>
+			<array>
+				<string>mov</string>
+				<string>mp4</string>
+				<string>m4v</string>
+				<string>mkv</string>
+				<string>webm</string>
+				<string>avi</string>
+				<string>mts</string>
+				<string>m2ts</string>
+				<string>mpg</string>
+				<string>mpeg</string>
+			</array>
 			<key>LSItemContentTypes</key>
 			<array>
 				<string>public.movie</string>
+				<string>com.apple.quicktime-movie</string>
+				<string>public.mpeg-4</string>
+				<string>public.avi</string>
 				<string>org.matroska.mkv</string>
 				<string>public.matroska</string>
 			</array>

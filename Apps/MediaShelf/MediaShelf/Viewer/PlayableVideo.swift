@@ -51,12 +51,17 @@ actor PlayableVideo {
         #endif
     }()
 
-    private static let containers: Set<String> = ["mkv", "mk3d", "mks", "webm"]
-    private static let baseVideoCopy: Set<String> = ["h264", "hevc", "av1", "mpeg4", "mpeg2video", "prores", "h263"]
+    /// Containers AVFoundation often cannot open directly.
+    private static let containers: Set<String> = ["mkv", "mk3d", "mks", "webm", "avi"]
+    /// Extensions we still try natively first (MOV/MP4), then remux if needed.
+    private static let nativeFirst: Set<String> = ["mov", "mp4", "m4v", "mts", "m2ts", "mpg", "mpeg"]
+    private static let baseVideoCopy: Set<String> = [
+        "h264", "hevc", "av1", "mpeg4", "mpeg2video", "prores", "h263", "mjpeg", "dnxhd", "dnxhr",
+    ]
     private static var videoCopy: Set<String> {
         vp9HardwareDecode ? baseVideoCopy.union(["vp9"]) : baseVideoCopy
     }
-    private static let audioCopy: Set<String> = ["aac", "ac3", "eac3", "mp3", "alac", "opus", "flac"]
+    private static let audioCopy: Set<String> = ["aac", "ac3", "eac3", "mp3", "alac", "opus", "flac", "pcm_s16le", "pcm_s24le"]
 
     private var jobs: [String: EncodeSession] = [:]
 
@@ -66,7 +71,17 @@ actor PlayableVideo {
 
     func prepare(_ url: URL, status: @escaping @Sendable (String) -> Void) async -> Result {
         let file = PlayableFile(url: url, totalSeconds: nil, segmentDirectory: nil)
-        guard Self.needsPreparation(url) else { return .ready(file) }
+        let ext = url.pathExtension.lowercased()
+        if Self.containers.contains(ext) == false {
+            if await Self.nativePlayable(url) {
+                return .ready(file)
+            }
+            // MOV and some MP4s claim a track but AVFoundation still cannot play them.
+            guard Self.nativeFirst.contains(ext) else {
+                return .external(url, "這個格式")
+            }
+            status("正在準備 \(ext.uppercased())…")
+        }
 
         let directory = Self.cacheDirectory(for: url)
         let movie = directory.appendingPathComponent("movie.mp4")
@@ -117,7 +132,7 @@ actor PlayableVideo {
             return
         }
         guard let video = codec(tool: probe, url: url, stream: "v:0") else {
-            gate.publish(.failed("這部 MKV 沒有影像軌。"))
+            gate.publish(.failed("這部影片沒有影像軌。"))
             return
         }
         if videoCopy.contains(video) {
@@ -145,7 +160,8 @@ actor PlayableVideo {
         if duration > 0 {
             try? String(duration).write(to: directory.appendingPathComponent("duration.txt"), atomically: true, encoding: .utf8)
         }
-        status("正在準備 MKV…")
+        let label = url.pathExtension.uppercased()
+        status("正在準備 \(label.isEmpty ? "影片" : label)…")
         cleanSegments(in: directory)
 
         var arguments = [
@@ -169,7 +185,7 @@ actor PlayableVideo {
         ]
 
         guard let process = start(ffmpeg, arguments: arguments, log: directory.appendingPathComponent("encode.log")) else {
-            gate.publish(.failed("無法開啟這部 MKV。"))
+            gate.publish(.failed("無法開啟這部影片。"))
             return
         }
         session.attach(process)
@@ -205,7 +221,7 @@ actor PlayableVideo {
             return
         }
         guard published else {
-            gate.publish(.failed("無法開啟這部 MKV。"))
+            gate.publish(.failed("無法開啟這部影片。"))
             return
         }
         FileManager.default.createFile(atPath: directory.appendingPathComponent("done").path, contents: Data())

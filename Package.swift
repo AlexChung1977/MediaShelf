@@ -17,9 +17,20 @@ let package = Package(
             name: "MediaShelfCore",
             path: "Sources/MediaShelfCore"
         ),
+        // Download, capture, and trim tools, vendored from the former FrameKeep repo.
+        .target(
+            name: "FramekeepKit",
+            path: "Sources/FramekeepKit",
+            swiftSettings: [
+                .define("FRAMEKEEP_KIT"),
+            ]
+        ),
         .executableTarget(
             name: "MediaShelfApp",
-            dependencies: ["MediaShelfCore"],
+            dependencies: [
+                "MediaShelfCore",
+                .target(name: "FramekeepKit", condition: .when(platforms: [.macOS])),
+            ],
             path: "Apps/MediaShelf/MediaShelf"
         ),
         .executableTarget(

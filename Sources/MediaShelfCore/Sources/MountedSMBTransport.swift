@@ -29,23 +29,7 @@ public actor MountedSMBTransport: SMBTransport {
     }
 
     public func listDirectory(path: String) async throws -> [DirectoryEntry] {
-        let dir = try resolve(path)
-        let names = try FileManager.default.contentsOfDirectory(atPath: dir.path)
-        return names.sorted().compactMap { name -> DirectoryEntry? in
-            if name.hasPrefix(".") { return nil }
-            let child = dir.appendingPathComponent(name)
-            var isDirectory: ObjCBool = false
-            guard FileManager.default.fileExists(atPath: child.path, isDirectory: &isDirectory) else { return nil }
-            let attrs = try? FileManager.default.attributesOfItem(atPath: child.path)
-            let rel = path.isEmpty ? name : (path as NSString).appendingPathComponent(name)
-            return DirectoryEntry(
-                name: name,
-                path: rel,
-                isDirectory: isDirectory.boolValue,
-                byteSize: isDirectory.boolValue ? nil : (attrs?[.size] as? NSNumber)?.int64Value,
-                modifiedAt: attrs?[.modificationDate] as? Date
-            )
-        }
+        try DirectoryListing.entries(at: try resolve(path), relativeRoot: path)
     }
 
     public func readFile(path: String, maxBytes: Int?) async throws -> Data {

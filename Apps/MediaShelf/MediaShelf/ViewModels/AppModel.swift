@@ -57,20 +57,30 @@ final class AppModel: ObservableObject {
     @Published var browserPath: String = ""
     @Published var browserEntries: [DirectoryEntry] = []
     @Published var kindFilter: LibraryKindFilter = .all
-    /// Bumps as thumbnail files land, so visible cells load the new JPEGs.
-    @Published var thumbnailPass = 0
     @Published var selectedAsset: MediaAsset?
     @Published var isSelecting = false
     @Published var selectedAssetIDs: Set<UUID> = []
     @Published var confirmTrashSelection = false
     @Published var statusMessage: String = "準備中"
     @Published var isBusy = false
+    /// When set (0...1), StatusBar shows a determinate progress bar (e.g. multi-file move).
+    @Published var busyProgress: Double?
+    /// Guards late progress callbacks from overwriting the final "已移動" status.
+    private var moveInFlight = false
     @Published var showAddSheet = false
     @Published var sourcePendingRemoval: UUID?
-    /// The window shows only the player. The thumbnail library stays hidden until this turns off.
+    /// Legacy single-window fullscreen player (iOS / fallback). On macOS the player is a separate window.
     @Published var playerOccupiesWindow = false
+    /// Finder / drag-open session: closing the player quits instead of revealing the library.
+    @Published var standalonePlayerSession = false
+    @Published var playerWindowFullScreen = false
+    /// When the player last asked AppKit to toggle full screen (used to debounce top-bar double-clicks).
+    var lastPlayerFullScreenToggle = Date.distantPast
     #if os(macOS)
     private var madeWindowFullScreen = false
+    private var isClosingViewer = false
+    /// The folder listing for the source currently on screen; replaced when another source is chosen.
+    private var browserReloadTask: Task<Void, Never>?
     #endif
 
     let library: LibraryService
@@ -88,7 +98,23 @@ final class AppModel: ObservableObject {
         }
         #if os(macOS)
         if Self.launchingWithFile {
+            standalonePlayerSession = true
             playerOccupiesWindow = true
+        }
+        // Leaves a stack sample in ~/Library/Logs/MediaShelf whenever the UI freezes.
+        HangRecorder.shared.start()
+        // Deferred index saves are written on quit so thumbnail progress isn't lost.
+        NotificationCenter.default.addObserver(
+            forName: NSApplication.willTerminateNotification,
+            object: nil,
+            queue: .main
+        ) { [library = self.library] _ in
+            let done = DispatchSemaphore(value: 0)
+            Task {
+                await library.flushIndex()
+                done.signal()
+            }
+            _ = done.wait(timeout: .now() + 2)
         }
         #endif
     }
@@ -96,6 +122,7 @@ final class AppModel: ObservableObject {
     #if os(macOS)
     /// True when Finder or a command-line path is opening a file, before the first frame.
     private static var launchingWithFile: Bool {
+        if FinderOpenBridge.preferPlayerOnly { return true }
         if FinderOpenBridge.queued.isEmpty == false { return true }
         return ProcessInfo.processInfo.arguments.dropFirst().contains { argument in
             guard argument.hasPrefix("-") == false else { return false }
@@ -107,22 +134,41 @@ final class AppModel: ObservableObject {
     #endif
 
     func bootstrap() async {
+        #if os(macOS)
+        if FinderOpenBridge.preferPlayerOnly {
+            standalonePlayerSession = true
+            FinderOpenBridge.hideLibraryWindows()
+        }
+        #endif
+        guard didBootstrap == false else {
+            // Second window (player/library) may call launch setup again.
+            let late = pendingOpenURLs
+            if late.isEmpty == false {
+                pendingOpenURLs.removeAll()
+                await openFiles(late)
+            }
+            return
+        }
         isBusy = true
         defer { isBusy = false }
         do {
             try await library.bootstrap()
-            if await library.snapshot().sources.isEmpty {
-                try await library.installDemoSources()
-            }
             let opened = pendingOpenURLs
             pendingOpenURLs.removeAll()
             didBootstrap = true
             if opened.isEmpty {
+                #if os(macOS)
+                if FinderOpenBridge.preferPlayerOnly {
+                    // Finder-only session: skip library warm-up until the user opens the app normally.
+                    statusMessage = "正在開啟…"
+                    return
+                }
+                #endif
                 await refresh()
                 statusMessage = "正在連線…"
                 await connectNetworkSources()
                 await reloadBrowser()
-                statusMessage = "正在產生縮圖…"
+                if await library.hasPendingThumbnails() { statusMessage = "正在產生縮圖…" }
                 await generateThumbnails()
                 await refresh()
                 let late = pendingOpenURLs
@@ -150,7 +196,7 @@ final class AppModel: ObservableObject {
             guard pendingOpenURLs.contains(where: { $0.standardizedFileURL.path == path }) == false else { continue }
             pendingOpenURLs.append(url)
         }
-        playerOccupiesWindow = true
+        beginStandalonePlayerIfNeeded()
         guard didBootstrap else { return }
         let batch = pendingOpenURLs
         pendingOpenURLs.removeAll()
@@ -159,17 +205,30 @@ final class AppModel: ObservableObject {
 
     func openFiles(_ urls: [URL]) async {
         playback.stop()
-        selectedAsset = nil
-        playerOccupiesWindow = true
+        beginStandalonePlayerIfNeeded()
         statusMessage = "正在開啟…"
+        #if os(macOS)
+        // Show the player shell immediately so hiding the library cannot quit the app.
+        if selectedAsset == nil {
+            playerOccupiesWindow = true
+            PlayerWindowBridge.open()
+            FinderOpenBridge.hideLibraryWindows()
+        }
+        #endif
         var first: MediaAsset?
         for url in urls {
             guard let asset = try? await library.adoptFile(at: url) else { continue }
             if first == nil { first = asset }
         }
         guard let asset = first else {
-            playerOccupiesWindow = false
             statusMessage = "沒有可播放的相片或影片"
+            #if os(macOS)
+            if standalonePlayerSession {
+                // Keep the player window with the error; user closes it to quit.
+                return
+            }
+            #endif
+            endPlayerPresentation()
             return
         }
         showingFavorites = false
@@ -179,14 +238,105 @@ final class AppModel: ObservableObject {
         if let required = kindFilter.mediaKind, asset.kind != required {
             kindFilter = .all
         }
-        selectedAsset = asset
-        playerOccupiesWindow = true
+        presentPlayer(asset)
         statusMessage = "已開啟 \(asset.displayName)"
+        // Keep Finder sessions on the player; library refresh can resurrect the thumbnail window.
+        if standalonePlayerSession == false {
+            await refresh()
+            await reloadBrowser()
+            presentPlayer(asset)
+        }
+        #if os(macOS)
+        FinderOpenBridge.hideLibraryWindows()
+        FinderOpenBridge.scheduleLibrarySuppression()
+        #endif
+    }
+
+    /// Thumbnail click. Items whose file has gone are removed from the library, and the player
+    /// opens the next item that still exists (the one before it when nothing follows).
+    func openFromGrid(_ asset: MediaAsset) async {
+        let items = visibleAssets
+        guard let start = items.firstIndex(where: { $0.id == asset.id }) else {
+            presentPlayer(asset)
+            return
+        }
+        let order = [asset] + Array(items[(start + 1)...]) + Array(items[..<start].reversed())
+        var removedNames: [String] = []
+        for candidate in order {
+            // Unknown means the source can't be checked right now: open it and let the player report.
+            if await library.fileStatus(of: candidate) == .missing {
+                do {
+                    try await library.removeAssetFromLibrary(id: candidate.id)
+                    removedNames.append(candidate.displayName)
+                } catch {
+                    statusMessage = error.localizedDescription
+                }
+                continue
+            }
+            presentPlayer(candidate)
+            break
+        }
         await refresh()
-        await reloadBrowser()
+        noteThumbnailsUpdated()
+        if removedNames.isEmpty == false {
+            statusMessage = removedNames.count == 1
+                ? "檔案已不存在，已從媒體庫移除：\(removedNames[0])"
+                : "已移除 \(removedNames.count) 個不存在的檔案"
+        }
+    }
+
+    /// Opens the selected item in the player window (macOS) or occupies the main window (iOS).
+    func presentPlayer(_ asset: MediaAsset) {
         selectedAsset = asset
         playerOccupiesWindow = true
+        #if os(macOS)
+        isClosingViewer = false
+        PlayerWindowBridge.open()
+        if standalonePlayerSession || FinderOpenBridge.preferPlayerOnly {
+            FinderOpenBridge.hideLibraryWindows()
+            FinderOpenBridge.scheduleLibrarySuppression()
+        }
+        #endif
     }
+
+    /// Switch the open player to another item without re-issuing openWindow (avoids SwiftUI crash).
+    private func replaceOpenPlayer(with asset: MediaAsset) {
+        selectedAsset = asset
+        playerOccupiesWindow = true
+        #if os(macOS)
+        isClosingViewer = false
+        #endif
+    }
+
+    private func beginStandalonePlayerIfNeeded() {
+        #if os(macOS)
+        FinderOpenBridge.preferPlayerOnly = true
+        standalonePlayerSession = true
+        playerOccupiesWindow = true
+        FinderOpenBridge.hideLibraryWindows()
+        FinderOpenBridge.scheduleLibrarySuppression()
+        #else
+        playerOccupiesWindow = true
+        #endif
+    }
+
+    private func endPlayerPresentation() {
+        selectedAsset = nil
+        playerOccupiesWindow = false
+        #if os(macOS)
+        PlayerWindowBridge.close()
+        // Hide any leftover player WindowGroup instance so source switches cannot resurrect it.
+        for window in NSApp.windows where Self.isPlayerNSWindow(window) {
+            window.orderOut(nil)
+        }        #endif
+    }
+
+    #if os(macOS)
+    private static func isPlayerNSWindow(_ window: NSWindow) -> Bool {
+        let id = window.identifier?.rawValue ?? ""
+        return id.contains("player") || window.title == "播放"
+    }
+    #endif
 
     func refresh() async {
         if showingFavorites == false, selectedSourceId == nil {
@@ -237,21 +387,40 @@ final class AppModel: ObservableObject {
     }
 
     func generateThumbnails() async {
+        let blankKey = "mediashelf.requeueBlankPosters.v1"
+        if UserDefaults.standard.bool(forKey: blankKey) == false {
+            let cleared = await library.requeueBlankVideoPosters()
+            UserDefaults.standard.set(true, forKey: blankKey)
+            if cleared > 0 {
+                statusMessage = "正在重做空白縮圖…"
+            }
+        }
         let priority = snapshot.assets.map(\.id)
-        await library.processThumbnails(priorityAssetIDs: priority) { [weak self] in
-            await self?.noteThumbnailsUpdated()
+        await library.processThumbnails(priorityAssetIDs: priority) { [weak self] updated in
+            await self?.noteThumbnailsUpdated(updated)
         }
     }
 
-    func noteThumbnailsUpdated() {
-        thumbnailPass += 1
+    /// Tells visible cells that posters changed. With ids, only those cells reload (and their cached
+    /// image is dropped); without, cells that still have no poster look again.
+    /// Not a published property: that would re-render every cell on every batch.
+    func noteThumbnailsUpdated(_ assetIDs: [UUID]? = nil) {
+        if let assetIDs {
+            for id in assetIDs { ThumbnailImageLoader.shared.invalidate(assetID: id) }
+        }
+        NotificationCenter.default.post(
+            name: .mediaShelfThumbnailsUpdated,
+            object: nil,
+            userInfo: assetIDs.map { ["ids": Set($0)] }
+        )
     }
 
     func beginSelecting() {
         isSelecting = true
         selectedAssetIDs = []
-        selectedAsset = nil
-        playerOccupiesWindow = false
+        if selectedAsset != nil {
+            closeViewer()
+        }
     }
 
     func cancelSelecting() {
@@ -274,34 +443,244 @@ final class AppModel: ObservableObject {
 
     func trashSelectedAssets() async {
         let ids = Array(selectedAssetIDs)
+        await trashAssets(ids: ids)
+        cancelSelecting()
+    }
+
+    func trashAssets(ids: [UUID]) async {
         guard ids.isEmpty == false else { return }
         isBusy = true
         defer { isBusy = false }
+        // Drop from the grid immediately so stale posters cannot linger while NAS I/O runs.
+        dropAssetsFromSnapshot(ids: Set(ids))
+        if let selected = selectedAsset, ids.contains(selected.id) {
+            playback.stop()
+            closeViewer()
+        }
         do {
             let count = try await library.trashAssets(ids)
-            cancelSelecting()
             await refresh()
-            await reloadBrowser()
-            statusMessage = "已移到垃圾桶 \(count) 項"
+            await reloadBrowser(importNewMedia: false)
+            noteThumbnailsUpdated()
+            statusMessage = "已刪除 \(count) 項"
         } catch {
+            await refresh()
             statusMessage = error.localizedDescription
         }
     }
 
-    func moveSelectedAssets(to destination: URL) async {
-        let ids = Array(selectedAssetIDs)
-        guard ids.isEmpty == false else { return }
+    /// Deletes the open item after the player confirmation dialog.
+    func trashCurrentAsset() async {
+        guard let current = selectedAsset else { return }
+        let name = current.displayName
+        let id = current.id
+        let items = visibleAssets
+        let nextAsset: MediaAsset? = {
+            guard let index = items.firstIndex(where: { $0.id == current.id }) else { return nil }
+            if items.indices.contains(index + 1) { return items[index + 1] }
+            if items.indices.contains(index - 1) { return items[index - 1] }
+            return nil
+        }()
         isBusy = true
         defer { isBusy = false }
-        do {
-            let count = try await library.moveAssets(ids, to: destination)
-            cancelSelecting()
-            await refresh()
-            await reloadBrowser()
-            statusMessage = "已移動 \(count) 項"
-        } catch {
-            statusMessage = error.localizedDescription
+        statusMessage = "正在刪除…"
+
+        // Release the open file first — deleting a file AVPlayer still holds fails on disk.
+        playback.stop()
+        #if os(macOS)
+        leaveWindowFullScreenIfNeeded()
+        #endif
+        dropAssetsFromSnapshot(ids: [id])
+        if let nextAsset {
+            replaceOpenPlayer(with: nextAsset)
+        } else {
+            selectedAsset = nil
+            playerOccupiesWindow = true
         }
+        try? await Task.sleep(for: .milliseconds(500))
+
+        do {
+            _ = try await library.trashAssets([id])
+            await refresh()
+            // Do not re-import: NAS listings can briefly still show a just-deleted file.
+            await reloadBrowser(importNewMedia: false)
+            noteThumbnailsUpdated()
+            statusMessage = "已刪除 · \(name)"
+            if nextAsset == nil || visibleAssets.contains(where: { $0.id == nextAsset?.id }) == false {
+                DispatchQueue.main.async { [weak self] in
+                    self?.closeViewer()
+                }
+            }
+        } catch {
+            await refresh()
+            statusMessage = "刪除失敗：\(error.localizedDescription)"
+            // Put the failed item back on screen if we had cleared the viewer.
+            if selectedAsset == nil,
+               let restored = snapshot.assets.first(where: { $0.id == id })
+                ?? visibleAssets.first(where: { $0.id == id })
+            {
+                presentPlayer(restored)
+            }
+        }
+    }
+
+    private func dropAssetsFromSnapshot(ids: Set<UUID>) {
+        guard ids.isEmpty == false else { return }
+        var next = snapshot
+        next.assets.removeAll { ids.contains($0.id) }
+        snapshot = next
+        selectedAssetIDs.subtract(ids)
+        favoriteIDs.subtract(ids)
+        noteThumbnailsUpdated()
+    }
+
+    func moveSelectedAssets(to destination: URL) async {
+        let ids = Array(selectedAssetIDs)
+        await moveAssets(ids: ids, to: destination)
+        cancelSelecting()
+    }
+
+    /// Moves the open player item. Releases the file first so SMB/NAS moves succeed.
+    func moveCurrentAsset(to destination: URL) async {
+        guard let current = selectedAsset else { return }
+        await moveAssets(ids: [current.id], to: destination)
+    }
+
+    func moveAssets(ids: [UUID], to destination: URL) async {
+        guard ids.isEmpty == false else { return }
+        isBusy = true
+        busyProgress = 0
+        defer {
+            isBusy = false
+            busyProgress = nil
+        }
+
+        let total = ids.count
+        let folderName = destination.lastPathComponent
+        let movingCurrent = selectedAsset.map { ids.contains($0.id) } ?? false
+        let currentName = selectedAsset?.displayName
+        let nextAsset: MediaAsset? = {
+            guard movingCurrent, let current = selectedAsset else { return nil }
+            let items = visibleAssets
+            guard let index = items.firstIndex(where: { $0.id == current.id }) else { return nil }
+            if items.indices.contains(index + 1) { return items[index + 1] }
+            if items.indices.contains(index - 1) { return items[index - 1] }
+            return nil
+        }()
+
+        statusMessage = "正在準備移動 \(total) 個檔案 → \(folderName)"
+        if movingCurrent {
+            // Release the open file first — moving a file AVPlayer still holds fails on disk.
+            playback.stop()
+            #if os(macOS)
+            leaveWindowFullScreenIfNeeded()
+            #endif
+            if let nextAsset {
+                // Do not call presentPlayer/openWindow here — that crashes SwiftUI when a
+                // second WindowGroup router also handles the same open notification.
+                replaceOpenPlayer(with: nextAsset)
+            } else {
+                selectedAsset = nil
+                playerOccupiesWindow = true
+            }
+            try? await Task.sleep(for: .milliseconds(500))
+        }
+
+        // Hide moved items in the current grid up front (refresh brings back if still in-scope).
+        dropAssetsFromSnapshot(ids: Set(ids))
+
+        moveInFlight = true
+        defer { moveInFlight = false }
+        do {
+            let count = try await library.moveAssets(ids, to: destination) { [weak self] progress in
+                Task { @MainActor [weak self] in
+                    guard let self, self.moveInFlight else { return }
+                    self.busyProgress = progress.fraction
+                    self.statusMessage = Self.moveStatusText(progress, folderName: folderName)
+                }
+            }
+            moveInFlight = false
+            await refresh()
+            await reloadBrowser(importNewMedia: false)
+            noteThumbnailsUpdated()
+            busyProgress = 1
+            if let currentName, movingCurrent, count == 1 {
+                statusMessage = "已移動 · \(currentName) → \(folderName)"
+            } else {
+                statusMessage = "已移動 \(count)/\(total) → \(folderName)"
+            }
+            if movingCurrent {
+                if nextAsset == nil || visibleAssets.contains(where: { $0.id == nextAsset?.id }) == false {
+                    // Defer dismiss so it does not race the grid refresh transaction.
+                    DispatchQueue.main.async { [weak self] in
+                        self?.closeViewer()
+                    }
+                }
+            }
+        } catch {
+            await refresh()
+            statusMessage = "移動失敗：\(error.localizedDescription)"
+            if movingCurrent,
+               selectedAsset == nil,
+               let restored = snapshot.assets.first(where: { ids.contains($0.id) })
+            {
+                presentPlayer(restored)
+            }
+        }
+    }
+
+    /// Byte-level status line, e.g. `移動 2/5 · 35% · 1.2 GB / 3.4 GB · 45 MB/s · 剩 1 分 20 秒 · 檔名`.
+    private static func moveStatusText(_ progress: MoveProgress, folderName: String) -> String {
+        let percent = Int((progress.fraction * 100).rounded())
+        var parts: [String] = []
+        let shownIndex = min(progress.completedFiles + 1, max(progress.totalFiles, 1))
+        parts.append("正在移動 \(shownIndex)/\(progress.totalFiles)")
+        parts.append("\(percent)%")
+        if progress.bytesTotal > 0 {
+            let done = ByteCountFormatter.string(fromByteCount: progress.bytesDone, countStyle: .file)
+            let total = ByteCountFormatter.string(fromByteCount: progress.bytesTotal, countStyle: .file)
+            parts.append("\(done) / \(total)")
+        }
+        if progress.bytesPerSecond > 1 {
+            let speed = ByteCountFormatter.string(fromByteCount: Int64(progress.bytesPerSecond), countStyle: .file)
+            parts.append("\(speed)/秒")
+        }
+        if let remaining = progress.secondsRemaining {
+            parts.append("剩 \(durationText(remaining))")
+        }
+        if progress.currentFileName.isEmpty == false {
+            parts.append("\(progress.currentFileName) → \(folderName)")
+        } else {
+            parts.append("→ \(folderName)")
+        }
+        return parts.joined(separator: " · ")
+    }
+
+    private static func durationText(_ seconds: Double) -> String {
+        let total = max(Int(seconds.rounded(.up)), 1)
+        if total < 60 { return "\(total) 秒" }
+        let hours = total / 3600
+        let minutes = (total % 3600) / 60
+        let secs = total % 60
+        if hours > 0 { return "\(hours) 小時 \(minutes) 分" }
+        if minutes >= 10 { return "\(minutes) 分" }
+        return "\(minutes) 分 \(secs) 秒"
+    }
+
+    /// Clicking the source that is already selected: go back to its root and reload the listing.
+    func reloadSelectedSource() async {
+        guard showingFavorites == false, selectedSourceId != nil else { return }
+        browserPath = ""
+        await reloadBrowser()
+    }
+
+    /// Records the sidebar choice immediately. The sidebar's List reads this value while it
+    /// re-renders, so an update that waits for a Task lets the row snap back to the old source.
+    func setSourceSelection(_ id: UUID?) {
+        showingFavorites = false
+        selectedFavoriteCategoryId = nil
+        selectedSourceId = id
+        browserPath = ""
     }
 
     func selectSource(_ id: UUID?) async {
@@ -309,9 +688,28 @@ final class AppModel: ObservableObject {
         selectedFavoriteCategoryId = nil
         selectedSourceId = id
         browserPath = ""
-        selectedAsset = nil
+        if selectedAsset != nil || playerOccupiesWindow {
+            closeViewer()
+        } else {
+            selectedAsset = nil
+            playerOccupiesWindow = false
+        }
+        let started = Date()
         await refresh()
-        await reloadBrowser()
+        let refreshed = Date()
+        // A newer source choice supersedes an unfinished folder listing for the old one.
+        browserReloadTask?.cancel()
+        let reload = Task { await reloadBrowser() }
+        browserReloadTask = reload
+        await reload.value
+        #if os(macOS)
+        HangRecorder.shared.note(String(
+            format: "source switch done: refresh %.2fs, folder listing %.2fs, %d items",
+            refreshed.timeIntervalSince(started),
+            Date().timeIntervalSince(refreshed),
+            snapshot.assets.count
+        ))
+        #endif
     }
 
     var favoriteListTitle: String {
@@ -325,9 +723,12 @@ final class AppModel: ObservableObject {
     func showFavorites(categoryId: UUID? = nil) async {
         showingFavorites = true
         selectedFavoriteCategoryId = categoryId
-        selectedAsset = nil
         browserPath = ""
         browserEntries = []
+        // Switching favorite lists should not keep a previous video playing.
+        if selectedAsset != nil {
+            closeViewer()
+        }
         await refresh()
     }
 
@@ -420,6 +821,24 @@ final class AppModel: ObservableObject {
         }
     }
 
+    func moveSources(ids: [UUID]) {
+        let lookup = Dictionary(uniqueKeysWithValues: snapshot.sources.map { ($0.id, $0) })
+        var ordered = ids.compactMap { lookup[$0] }
+        let kept = Set(ordered.map(\.id))
+        ordered.append(contentsOf: snapshot.sources.filter { kept.contains($0.id) == false })
+        snapshot.sources = ordered
+        let saved = ordered.map(\.id)
+        Task {
+            try? await library.reorderSources(saved)
+        }
+    }
+
+    func moveSources(from offsets: IndexSet, to destination: Int) {
+        var sources = snapshot.sources
+        sources.move(fromOffsets: offsets, toOffset: destination)
+        moveSources(ids: sources.map(\.id))
+    }
+
     func requestRemoveSelectedSource() {
         sourcePendingRemoval = selectedSourceId
     }
@@ -446,10 +865,20 @@ final class AppModel: ObservableObject {
         }
     }
 
-    /// SMB、WebDAV，以及掛在 /Volumes 的 NAS 資料夾，啟動時直接連線。
+    /// SMB、WebDAV，以及掛在 /Volumes 的 NAS 資料夾，啟動時先掛載再連線。
     func connectNetworkSources() async {
-        // Prefer Finder-mounted folders; the in-app SMB type now mounts the same way.
         let sources = await library.snapshot().sources.filter(Self.shouldAutoConnect)
+        #if os(macOS)
+        let roots = sources.compactMap { Self.volumeRoot(for: $0) }
+        if roots.isEmpty == false {
+            statusMessage = "正在掛載 NAS…"
+            let results = await NASVolumeMount.shared.ensureMounted(roots: roots)
+            let missing = results.filter { $0.value == false }.map(\.key).sorted()
+            if missing.isEmpty == false {
+                statusMessage = "尚未掛上：\(missing.joined(separator: ", "))。可在 Finder 連線伺服器，或等登入項目自動掛載。"
+            }
+        }
+        #endif
         for source in sources {
             await prepareVolumeIfNeeded(source)
             try? await library.connect(sourceId: source.id)
@@ -459,14 +888,30 @@ final class AppModel: ObservableObject {
 
     private func prepareVolumeIfNeeded(_ source: MediaSourceConfig) async {
         #if os(macOS)
-        guard source.kind == .localFolder else { return }
-        statusMessage = "正在掛載 NAS…"
-        let mounted = await NASVolumeMount.shared.ensureMounted(rootPath: source.rootURI)
+        guard let mountPath = Self.volumeRoot(for: source) else { return }
+        let mounted = await NASVolumeMount.shared.ensureMounted(rootPath: mountPath)
         if mounted == false {
-            statusMessage = "NAS 還沒掛載。請確認 NAS 已開機，並允許 MediaShelf 使用區域網路。"
+            let share = mountPath.split(separator: "/").dropFirst().first.map(String.init) ?? mountPath
+            statusMessage = "還沒看到 \(share)。請確認 NAS / PN40 已開機，或用 Finder「前往 → 連線伺服器」掛載。"
         }
         #endif
     }
+
+    #if os(macOS)
+    private static func volumeRoot(for source: MediaSourceConfig) -> String? {
+        switch source.kind {
+        case .localFolder:
+            return source.rootURI.hasPrefix("/Volumes/") ? source.rootURI : nil
+        case .smb:
+            guard let location = try? SMBLocation.parse(uri: source.rootURI),
+                  location.host.lowercased() != "nas.local"
+            else { return nil }
+            return "/Volumes/\(location.share)"
+        case .webdav:
+            return nil
+        }
+    }
+    #endif
 
     private static func shouldAutoConnect(_ source: MediaSourceConfig) -> Bool {
         switch source.kind {
@@ -483,7 +928,20 @@ final class AppModel: ObservableObject {
         defer { isBusy = false }
         do {
             if let source = snapshot.sources.first(where: { $0.id == id }) {
+                #if os(macOS)
+                await NASVolumeMount.shared.clearAttempts()
+                #endif
                 await prepareVolumeIfNeeded(source)
+                if source.kind == .localFolder {
+                    let path = source.rootURI.hasPrefix("file:")
+                        ? (URL(string: source.rootURI)?.path ?? source.rootURI)
+                        : source.rootURI
+                    if FileManager.default.fileExists(atPath: path) == false {
+                        statusMessage = "找不到「\(source.name)」：\(path)。請先在 Finder 掛載對應磁碟。"
+                        await refresh()
+                        return
+                    }
+                }
             }
             try await library.connect(sourceId: id)
             statusMessage = "已連線"
@@ -501,15 +959,46 @@ final class AppModel: ObservableObject {
             statusMessage = "掃描中…"
             let progress = try await library.scan(sourceId: id)
             await refresh()
-            statusMessage = "正在產生縮圖…"
+            noteThumbnailsUpdated()
+            if await library.hasPendingThumbnails() { statusMessage = "正在產生縮圖…" }
             await generateThumbnails()
-            statusMessage = "掃描完成 · \(progress.discoveredAssets) 筆新媒體 · 共掃 \(progress.scannedFiles) 項"
+            var parts: [String] = ["共掃 \(progress.scannedFiles) 項"]
+            if progress.discoveredAssets > 0 {
+                parts.append("新增 \(progress.discoveredAssets)")
+            }
+            if progress.removedAssets > 0 {
+                parts.append("清除失效 \(progress.removedAssets)")
+            }
+            statusMessage = "掃描完成 · " + parts.joined(separator: " · ")
         } catch {
             statusMessage = error.localizedDescription
         }
     }
 
-    func reloadBrowser() async {
+    /// Removes index rows / posters for files that are already gone on disk.
+    func pruneMissingFromSelected() async {
+        guard let id = selectedSourceId else {
+            statusMessage = "請先選一個來源"
+            return
+        }
+        isBusy = true
+        defer { isBusy = false }
+        do {
+            statusMessage = "正在清理失效項目…"
+            let removed = try await library.pruneMissingAssets(sourceId: id)
+            await refresh()
+            noteThumbnailsUpdated()
+            if removed == 0 {
+                statusMessage = "沒有失效項目"
+            } else {
+                statusMessage = "已清除 \(removed) 筆失效項目（檔案已不在）"
+            }
+        } catch {
+            statusMessage = error.localizedDescription
+        }
+    }
+
+    func reloadBrowser(importNewMedia: Bool = true) async {
         guard showingFavorites == false else {
             browserEntries = []
             return
@@ -518,16 +1007,25 @@ final class AppModel: ObservableObject {
             browserEntries = []
             return
         }
+        let path = browserPath
         do {
-            let entries = try await library.listDirectory(sourceId: id, path: browserPath)
+            let entries = try await library.listDirectory(sourceId: id, path: path)
+            // The user may have switched sources while a slow NAS was still answering;
+            // don't let the stale listing overwrite the current one.
+            guard selectedSourceId == id, browserPath == path, showingFavorites == false else { return }
             browserEntries = entries
-            let added = try await library.importListedMedia(sourceId: id, entries: entries)
-            await refresh()
-            if added > 0 {
-                statusMessage = "正在產生縮圖…"
-                Task { await generateThumbnails() }
+            if importNewMedia {
+                let added = try await library.importListedMedia(sourceId: id, entries: entries)
+                await refresh()
+                if added > 0 {
+                    statusMessage = "正在產生縮圖…"
+                    Task { await generateThumbnails() }
+                }
+            } else {
+                await refresh()
             }
         } catch {
+            guard selectedSourceId == id, browserPath == path else { return }
             browserEntries = []
             statusMessage = error.localizedDescription
         }
@@ -543,8 +1041,11 @@ final class AppModel: ObservableObject {
                 _ = try? await library.importListedMedia(sourceId: id, entries: [entry])
                 await refresh()
             }
-            selectedAsset = visibleAssets.first { $0.relativePath == entry.path }
-                ?? snapshot.assets.first { $0.relativePath == entry.path }
+            if let asset = visibleAssets.first(where: { $0.relativePath == entry.path })
+                ?? snapshot.assets.first(where: { $0.relativePath == entry.path })
+            {
+                presentPlayer(asset)
+            }
         }
     }
 
@@ -554,52 +1055,117 @@ final class AppModel: ObservableObject {
         guard let index = items.firstIndex(where: { $0.id == current.id }) else { return }
         let next = index + delta
         guard items.indices.contains(next) else { return }
-        selectedAsset = items[next]
+        presentPlayer(items[next])
     }
 
-    func closeViewer() {
+    /// - Parameter quitIfStandalone: 從 Finder 直接開影片（只有播放器）時，關閉播放器預設會一併結束程式；
+    ///   交給剪接軟體時傳 false，避免 MediaShelf 看起來像當掉。
+    func closeViewer(quitIfStandalone: Bool = true) {
         playback.stop()
-        let leaveFullScreen = playerOccupiesWindow
+        #if os(macOS)
+        guard isClosingViewer == false else { return }
+        isClosingViewer = true
+        leaveWindowFullScreenIfNeeded()
+        let wasStandalone = standalonePlayerSession || FinderOpenBridge.preferPlayerOnly
+        let quitAfterClose = standalonePlayerSession && quitIfStandalone
+        standalonePlayerSession = false
+        playerWindowFullScreen = false
+        if wasStandalone && quitIfStandalone == false {
+            // 結束「只有播放器」模式：否則播放器視窗一被隱藏，PlayerWindowChrome 又會因為
+            // preferPlayerOnly 把它叫回前景（卡在 spinner）。改回顯示資料庫視窗。
+            FinderOpenBridge.preferPlayerOnly = false
+            FinderOpenBridge.ensureLibraryWindowIfNeeded()
+            if let library = NSApp.windows.first(where: { FinderOpenBridge.isLibraryWindow($0) }) {
+                library.makeKeyAndOrderFront(nil)
+            }
+            DispatchQueue.main.async { [weak self] in
+                self?.endPlayerPresentation()
+                self?.isClosingViewer = false
+            }
+            return
+        }
+        endPlayerPresentation()
+        if quitAfterClose {
+            DispatchQueue.main.async {
+                NSApp.terminate(nil)
+            }
+        } else {
+            isClosingViewer = false
+        }
+        #else
         playerOccupiesWindow = false
         selectedAsset = nil
-        if leaveFullScreen {
-            leaveWindowFullScreenIfNeeded()
-        }
+        #endif
     }
 
     func togglePlayerFullScreen() {
+        #if os(macOS)
+        lastPlayerFullScreenToggle = Date()
+        DispatchQueue.main.async {
+            let window = Self.playerNSWindow() ?? NSApp.keyWindow
+            guard let window else { return }
+            if window.styleMask.contains(.fullScreen) {
+                self.madeWindowFullScreen = false
+                self.playerWindowFullScreen = false
+                window.toggleFullScreen(nil)
+            } else {
+                self.madeWindowFullScreen = true
+                self.playerWindowFullScreen = true
+                window.toggleFullScreen(nil)
+            }
+        }
+        #else
         if playerOccupiesWindow {
             exitPlayerFullScreen()
         } else {
             enterPlayerFullScreen()
         }
+        #endif
     }
 
     func enterPlayerFullScreen() {
         guard let kind = selectedAsset?.kind, kind == .video || kind == .image else { return }
-        playerOccupiesWindow = true
         #if os(macOS)
-        DispatchQueue.main.async {
-            guard let window = NSApp.keyWindow ?? NSApp.mainWindow else { return }
-            if window.styleMask.contains(.fullScreen) == false {
-                self.madeWindowFullScreen = true
-                window.toggleFullScreen(nil)
-            }
+        if selectedAsset != nil {
+            PlayerWindowBridge.open()
         }
+        DispatchQueue.main.async {
+            let window = Self.playerNSWindow() ?? NSApp.keyWindow
+            guard let window, window.styleMask.contains(.fullScreen) == false else { return }
+            self.madeWindowFullScreen = true
+            self.playerWindowFullScreen = true
+            window.toggleFullScreen(nil)
+        }
+        #else
+        playerOccupiesWindow = true
         #endif
     }
 
     func exitPlayerFullScreen() {
+        #if os(macOS)
+        playerWindowFullScreen = false
+        leaveWindowFullScreenIfNeeded()
+        #else
         playerOccupiesWindow = false
         leaveWindowFullScreenIfNeeded()
+        #endif
     }
+
+    #if os(macOS)
+    private static func playerNSWindow() -> NSWindow? {
+        NSApp.windows.first {
+            ($0.identifier?.rawValue.contains("player") == true)
+                || ($0.title != "MediaShelf" && $0.isVisible)
+        }
+    }
+    #endif
 
     private func leaveWindowFullScreenIfNeeded() {
         #if os(macOS)
         guard madeWindowFullScreen else { return }
         madeWindowFullScreen = false
         DispatchQueue.main.async {
-            guard let window = NSApp.keyWindow ?? NSApp.mainWindow,
+            guard let window = Self.playerNSWindow() ?? NSApp.keyWindow,
                   window.styleMask.contains(.fullScreen) else { return }
             window.toggleFullScreen(nil)
         }
@@ -639,65 +1205,61 @@ final class AppModel: ObservableObject {
         }
     }
 
-    /// Prefer the Synology `home` share so thumbs and the index can be shared with other devices.
-    /// Falls back to the Mac-local Application Support folder when the volume is offline.
+    /// Always use the Mac-local Application Support folder for the index and source list.
+    /// Switching between local and `/Volumes/home/MediaShelf` made sources appear/disappear.
     private static func defaultSupportDirectory() -> URL {
         let local = (FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
             ?? FileManager.default.temporaryDirectory)
             .appendingPathComponent("MediaShelf", isDirectory: true)
-        let nas = URL(fileURLWithPath: "/Volumes/home/MediaShelf", isDirectory: true)
-        let home = URL(fileURLWithPath: "/Volumes/home", isDirectory: true)
-        guard FileManager.default.fileExists(atPath: home.path) else { return local }
-        try? FileManager.default.createDirectory(at: nas, withIntermediateDirectories: true)
-        var isDirectory: ObjCBool = false
-        guard FileManager.default.fileExists(atPath: nas.path, isDirectory: &isDirectory),
-              isDirectory.boolValue,
-              FileManager.default.isWritableFile(atPath: nas.path)
-        else { return local }
-        migrateLibraryIfNeeded(from: local, to: nas)
-        return nas
+        try? FileManager.default.createDirectory(at: local, withIntermediateDirectories: true)
+        mergeNASSourcesIntoLocalIfNeeded(local: local)
+        return local
     }
 
-    /// Copies index and thumbs onto the NAS the first time that folder is empty.
-    private static func migrateLibraryIfNeeded(from local: URL, to nas: URL) {
-        let nasIndex = nas.appendingPathComponent("index.json")
+    /// One-time: pull source entries from the old NAS index so nothing is lost after we stop using it.
+    private static func mergeNASSourcesIntoLocalIfNeeded(local: URL) {
+        let marker = local.appendingPathComponent(".merged-nas-sources-v1")
+        guard FileManager.default.fileExists(atPath: marker.path) == false else { return }
+        let nasIndex = URL(fileURLWithPath: "/Volumes/home/MediaShelf/index.json")
         let localIndex = local.appendingPathComponent("index.json")
-        let marker = nas.appendingPathComponent(".migrated-from-mac")
-        if FileManager.default.fileExists(atPath: nasIndex.path)
-            || FileManager.default.fileExists(atPath: marker.path)
-        {
-            return
-        }
-        guard FileManager.default.fileExists(atPath: localIndex.path) else {
-            FileManager.default.createFile(atPath: marker.path, contents: Data())
-            return
-        }
-        let localThumbs = local.appendingPathComponent("Thumbs", isDirectory: true)
-        let nasThumbs = nas.appendingPathComponent("Thumbs", isDirectory: true)
-        if let data = try? Data(contentsOf: localIndex),
-           var text = String(data: data, encoding: .utf8)
-        {
-            // Absolute thumb paths in the index must point at the NAS copy.
-            text = text.replacingOccurrences(of: localThumbs.path, with: nasThumbs.path)
-            try? text.data(using: .utf8)?.write(to: nasIndex, options: .atomic)
-        } else {
-            try? FileManager.default.copyItem(at: localIndex, to: nasIndex)
-        }
-        if FileManager.default.fileExists(atPath: localThumbs.path) {
-            try? FileManager.default.createDirectory(at: nasThumbs, withIntermediateDirectories: true)
-            // Copy in the background so the first launch is not blocked by hundreds of MB.
-            DispatchQueue.global(qos: .utility).async {
-                let enumerator = FileManager.default.enumerator(at: localThumbs, includingPropertiesForKeys: nil)
-                while let file = enumerator?.nextObject() as? URL {
-                    let destination = nasThumbs.appendingPathComponent(file.lastPathComponent)
-                    if FileManager.default.fileExists(atPath: destination.path) == false {
-                        try? FileManager.default.copyItem(at: file, to: destination)
-                    }
-                }
-                FileManager.default.createFile(atPath: marker.path, contents: Data())
-            }
-        } else {
+        defer {
             FileManager.default.createFile(atPath: marker.path, contents: Data())
         }
+        guard FileManager.default.fileExists(atPath: nasIndex.path),
+              let nasData = try? Data(contentsOf: nasIndex),
+              let nasJSON = try? JSONSerialization.jsonObject(with: nasData) as? [String: Any],
+              let nasSources = nasJSON["sources"] as? [[String: Any]]
+        else { return }
+
+        var localJSON: [String: Any] = [:]
+        if let localData = try? Data(contentsOf: localIndex),
+           let parsed = try? JSONSerialization.jsonObject(with: localData) as? [String: Any]
+        {
+            localJSON = parsed
+        }
+        var localSources = localJSON["sources"] as? [[String: Any]] ?? []
+        let existingRoots = Set(localSources.compactMap { source -> String? in
+            guard let uri = source["rootURI"] as? String else { return nil }
+            return URL(fileURLWithPath: uri).standardizedFileURL.path
+        })
+
+        var added = false
+        for source in nasSources {
+            guard let uri = source["rootURI"] as? String else { continue }
+            let root = URL(fileURLWithPath: uri).standardizedFileURL.path
+            guard existingRoots.contains(root) == false else { continue }
+            localSources.append(source)
+            added = true
+        }
+        guard added else { return }
+
+        localJSON["sources"] = localSources
+        if localJSON["assets"] == nil { localJSON["assets"] = [] }
+        if localJSON["thumbs"] == nil { localJSON["thumbs"] = [] }
+        if localJSON["favorites"] == nil { localJSON["favorites"] = [] }
+        if localJSON["favoriteCategories"] == nil { localJSON["favoriteCategories"] = [] }
+        guard let out = try? JSONSerialization.data(withJSONObject: localJSON, options: [.prettyPrinted]),
+              (try? out.write(to: localIndex, options: .atomic)) != nil
+        else { return }
     }
 }

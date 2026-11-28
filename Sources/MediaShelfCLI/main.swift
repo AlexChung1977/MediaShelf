@@ -52,12 +52,13 @@ struct MediaShelfCLI {
             .appendingPathComponent("mediashelf-demo-\(UUID().uuidString)", isDirectory: true)
         let library = LibraryService(supportDirectory: support)
         try await library.bootstrap()
-        try await library.installDemoSources()
-
-        let sources = await library.snapshot().sources
-        guard let smb = sources.first(where: { $0.kind == .smb }) else {
-            throw MediaShelfError.io("Demo SMB source missing")
-        }
+        let smb = try await library.addSource(
+            name: "NAS · LAN (Test)",
+            kind: .smb,
+            rootURI: "smb://nas.local/media",
+            username: "demo",
+            password: "demo"
+        )
 
         print("Connecting SMB demo \(smb.rootURI) ...")
         try await library.connect(sourceId: smb.id)

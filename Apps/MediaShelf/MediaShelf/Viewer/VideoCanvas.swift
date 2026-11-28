@@ -30,10 +30,11 @@ final class PlaybackController {
     }
 
     @discardableResult
-    func open(url: URL, assetID: UUID) -> Int {
+    func open(url: URL, assetID: UUID, startPlaying: Bool = true) -> Int {
         generation += 1
         let token = generation
         if self.assetID == assetID, self.currentURL == url, player.currentItem != nil {
+            if startPlaying { player.play() } else { player.pause() }
             return token
         }
         self.assetID = assetID
@@ -50,8 +51,17 @@ final class PlaybackController {
         preparedItem = nil
         player.removeAllItems()
         player.insert(item, after: nil)
-        player.play()
+        if startPlaying {
+            player.play()
+        } else {
+            player.pause()
+        }
         return token
+    }
+
+    func applyVolume(_ volume: Float, muted: Bool) {
+        player.isMuted = muted
+        player.volume = muted ? 0 : max(0, min(1, volume))
     }
 
     func beginSegments(assetID: UUID) {
@@ -88,7 +98,9 @@ final class PlaybackController {
 
     func globalSeconds() -> Double {
         guard let item = player.currentItem, let segment = segments.first(where: { $0.item === item }) else {
-            return player.currentTime().seconds
+            // An invalid CMTime (e.g. right after the file was moved) reports NaN seconds.
+            let seconds = player.currentTime().seconds
+            return seconds.isFinite ? seconds : 0
         }
         let local = item.currentTime().seconds
         return segment.start + (local.isFinite ? local : 0)
@@ -134,8 +146,11 @@ final class PlaybackController {
         currentURL = nil
         segments = []
         expectsMoreSegments = false
+        preparedID = nil
+        preparedItem = nil
         player.pause()
         player.removeAllItems()
+        player.replaceCurrentItem(with: nil)
     }
 }
 
@@ -147,6 +162,8 @@ struct VideoCanvas: View {
     @Binding var headroom: CGFloat
     @Binding var chromeVisible: Bool
     var autoplay = false
+    /// When false, the player loads paused until the user presses play.
+    var startPlaying = true
     var onPage: (Int) -> Void
     var onDismiss: () -> Void
     var onSignal: (PhotoGestureState.Signal) -> Void
@@ -167,6 +184,8 @@ struct VideoCanvas: View {
     @State private var rotation: Angle = .zero
     @State private var liveRotation: Angle = .zero
     @State private var videoSize: CGSize = .zero
+    @AppStorage("playerVolume") private var playerVolume = 1.0
+    @AppStorage("playerMuted") private var playerMuted = false
     @EnvironmentObject private var model: AppModel
 
     private var player: AVPlayer { model.playback.player }
@@ -219,6 +238,9 @@ struct VideoCanvas: View {
                 }
             }
             .animation(.easeOut(duration: 0.18), value: chromeVisible)
+            .onChange(of: geo.size) { _, size in
+                gesture.containerResized(to: size)
+            }
             .background {
                 Button(playing ? "暫停" : "播放") {
                     togglePlayback()
@@ -229,7 +251,10 @@ struct VideoCanvas: View {
                 .accessibilityHidden(true)
             }
         }
-        .onAppear { playbackToken = model.playback.open(url: url, assetID: asset.id) }
+        .onAppear {
+            applyStoredVolume()
+            playbackToken = model.playback.open(url: url, assetID: asset.id, startPlaying: startPlaying)
+        }
         .onChange(of: asset.id) { _, _ in
             gesture.resetForNewItem()
             rotation = .zero
@@ -237,8 +262,17 @@ struct VideoCanvas: View {
             videoSize = .zero
         }
         .onChange(of: url) { _, newURL in
-            playbackToken = model.playback.open(url: newURL, assetID: asset.id)
+            applyStoredVolume()
+            playbackToken = model.playback.open(url: newURL, assetID: asset.id, startPlaying: startPlaying)
         }
+        .onChange(of: playerVolume) { _, _ in applyStoredVolume() }
+        .onChange(of: playerMuted) { _, _ in applyStoredVolume() }
+        #if os(macOS)
+        .onChange(of: videoSize) { _, size in
+            // Only the standalone player window resizes; an inline viewer leaves its window alone.
+            if size != .zero { PlayerWindowBridge.fitToVideo(size) }
+        }
+        #endif
         .onDisappear { model.playback.pauseIfOwner(playbackToken) }
         .task(id: url) {
             filmstrip = []
@@ -267,8 +301,9 @@ struct VideoCanvas: View {
         .task {
             while Task.isCancelled == false {
                 try? await Task.sleep(for: .milliseconds(250))
-                if let totalSeconds, totalSeconds > 0 {
-                    if isScrubbing == false { currentSeconds = model.playback.globalSeconds() }
+                if let totalSeconds, totalSeconds.isFinite, totalSeconds > 0 {
+                    let global = model.playback.globalSeconds()
+                    if isScrubbing == false, global.isFinite { currentSeconds = global }
                     durationSeconds = totalSeconds
                 } else {
                     let item = player.currentItem
@@ -315,13 +350,13 @@ struct VideoCanvas: View {
         .background {
             RoundedRectangle(cornerRadius: 26, style: .continuous)
                 .fill(.ultraThinMaterial)
-                .opacity(0.75)
+                .opacity(0.3)
             RoundedRectangle(cornerRadius: 26, style: .continuous)
-                .fill(.black.opacity(0.28))
+                .fill(.black.opacity(0.1))
         }
         .overlay {
             RoundedRectangle(cornerRadius: 26, style: .continuous)
-                .strokeBorder(.white.opacity(0.12), lineWidth: 1)
+                .strokeBorder(.white.opacity(0.06), lineWidth: 1)
         }
         .environment(\.colorScheme, .dark)
         .contentShape(RoundedRectangle(cornerRadius: 26, style: .continuous))
@@ -350,6 +385,7 @@ struct VideoCanvas: View {
                 Text(timeLabel)
                     .font(.caption.monospacedDigit())
                     .foregroundStyle(.white.opacity(0.9))
+                volumeControls
                 Spacer(minLength: 0)
                 if rotation.degrees.truncatingRemainder(dividingBy: 360) != 0 {
                     chromeButton("轉正", systemImage: "rotate.left") {
@@ -385,9 +421,10 @@ struct VideoCanvas: View {
         Button(action: action) {
             Image(systemName: systemImage)
                 .font(.system(size: size, weight: .semibold))
-                .foregroundStyle(.white)
+                .foregroundStyle(.white.opacity(0.85))
+                .shadow(color: .black.opacity(0.45), radius: 3)
                 .frame(width: size + 30, height: size + 30)
-                .background(Circle().fill(.white.opacity(size > 30 ? 0.18 : 0.08)))
+                .background(Circle().fill(.white.opacity(size > 30 ? 0.08 : 0.03)))
                 .contentShape(Circle())
         }
         .buttonStyle(.plain)
@@ -451,16 +488,61 @@ struct VideoCanvas: View {
     }
 
     private func filmstripIndex(count: Int) -> Int {
-        guard count > 0, durationSeconds > 0 else { return 0 }
+        guard count > 0, durationSeconds.isFinite, durationSeconds > 0, currentSeconds.isFinite else { return 0 }
         let fraction = min(max(currentSeconds / durationSeconds, 0), 0.999)
+        guard fraction.isFinite else { return 0 }
         return min(count - 1, Int(fraction * Double(count)))
     }
 
     private func seekToFilmFrame(_ index: Int, count: Int) {
-        guard count > 0, durationSeconds > 0 else { return }
+        guard count > 0, durationSeconds.isFinite, durationSeconds > 0 else { return }
         let seconds = durationSeconds * (Double(index) + 0.5) / Double(count)
         seek(to: min(seconds, max(0, durationSeconds - 0.05)))
         onRevealChrome()
+    }
+
+    private var volumeControls: some View {
+        HStack(spacing: 8) {
+            Button {
+                playerMuted.toggle()
+                onRevealChrome()
+            } label: {
+                Image(systemName: volumeSymbol)
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundStyle(.white)
+                    .frame(width: 28, height: 28)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(playerMuted || playerVolume <= 0.001 ? "取消靜音" : "靜音")
+
+            TouchSlider(
+                value: Binding(
+                    get: { playerVolume },
+                    set: { next in
+                        playerVolume = min(max(next, 0), 1)
+                        if playerVolume > 0.001 { playerMuted = false }
+                        onRevealChrome()
+                    }
+                ),
+                range: 0...1,
+                tint: .white,
+                label: "音量",
+                valueText: "\(Int((playerMuted ? 0 : playerVolume) * 100))%"
+            )
+            .frame(width: 120)
+        }
+    }
+
+    private var volumeSymbol: String {
+        if playerMuted || playerVolume <= 0.001 { return "speaker.slash.fill" }
+        if playerVolume < 0.34 { return "speaker.wave.1.fill" }
+        if playerVolume < 0.67 { return "speaker.wave.2.fill" }
+        return "speaker.wave.3.fill"
+    }
+
+    private func applyStoredVolume() {
+        model.playback.applyVolume(Float(playerVolume), muted: playerMuted)
     }
 
     private func togglePlayback() {
@@ -481,8 +563,8 @@ struct VideoCanvas: View {
 
     private var fullScreenButton: some View {
         chromeButton(
-            model.playerOccupiesWindow ? "結束全螢幕" : "全螢幕",
-            systemImage: model.playerOccupiesWindow
+            model.playerWindowFullScreen ? "結束全螢幕" : "全螢幕",
+            systemImage: model.playerWindowFullScreen
                 ? "arrow.down.right.and.arrow.up.left"
                 : "arrow.up.left.and.arrow.down.right"
         ) {
@@ -675,11 +757,14 @@ struct VideoCanvas: View {
 }
 
 private enum VideoFilmstrip {
+    /// Always this many frames, spread evenly across the video.
+    static let filmstripFrameCount = 20
+
     static func make(url: URL) async -> [CGImage] {
         let asset = AVURLAsset(url: url)
         let duration = (try? await asset.load(.duration))?.seconds ?? 0
         guard duration.isFinite, duration > 0.3 else { return [] }
-        let count = min(12, max(4, Int(duration / 2)))
+        let count = filmstripFrameCount
         let generator = AVAssetImageGenerator(asset: asset)
         generator.appliesPreferredTrackTransform = true
         generator.maximumSize = CGSize(width: 160, height: 90)
@@ -689,13 +774,16 @@ private enum VideoFilmstrip {
             let seconds = duration * (Double(index) + 0.5) / Double(count)
             return CMTime(seconds: min(seconds, max(0.05, duration - 0.05)), preferredTimescale: 600)
         }
-        var frames: [CGImage] = []
+        // Frames arrive in completion order, so keep them by their requested time.
+        var byTime: [(time: CMTime, image: CGImage)] = []
         for await result in generator.images(for: times) {
-            if case .success(_, let image, _) = result {
-                frames.append(image)
+            if case .success(let requested, let image, _) = result {
+                byTime.append((requested, image))
             }
         }
-        return frames
+        return times.compactMap { time in
+            byTime.first { CMTimeCompare($0.time, time) == 0 }?.image
+        }
     }
 }
 

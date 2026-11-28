@@ -1,4 +1,5 @@
 import SwiftUI
+import UniformTypeIdentifiers
 import MediaShelfCore
 
 struct LibraryGridView: View {
@@ -6,6 +7,63 @@ struct LibraryGridView: View {
     @AppStorage("libraryThumbnailSize") private var thumbnailSize = 140.0
     @State private var gridWidth: CGFloat = 400
     @State private var pickingMoveFolder = false
+    @State private var assetPendingTrash: MediaAsset?
+    @State private var moveTargetIDs: [UUID] = []
+    /// The grid builds this many pages of cells and adds another as you scroll near the end.
+    @State private var loadedPages = LibraryGridView.initialPages
+    #if os(macOS)
+    @Environment(\.openSettings) private var openSettings
+    /// Cell frames for rubber-band selection. A reference box, so reporting frames never re-renders the grid.
+    @State private var cellFrames = CellFrameBox()
+    @State private var marquee: CGRect?
+    @State private var marqueeStart: CGPoint?
+    /// Selection that was already there when the drag began; the drag adds to it.
+    @State private var marqueeBase: Set<UUID>?
+    #endif
+
+    #if os(macOS)
+    private var marqueeOverlay: some View {
+        Group {
+            if let marquee {
+                Rectangle()
+                    .fill(ShelfTheme.accent.opacity(0.15))
+                    .overlay(Rectangle().stroke(ShelfTheme.accent, lineWidth: 1))
+                    .frame(width: marquee.width, height: marquee.height)
+                    .offset(x: marquee.minX, y: marquee.minY)
+                    .allowsHitTesting(false)
+            }
+        }
+    }
+
+    /// Click-drag over the grid selects every cell the rectangle touches.
+    private var marqueeGesture: some Gesture {
+        DragGesture(minimumDistance: 6, coordinateSpace: .named("libraryGrid"))
+            .onChanged { value in
+                if marqueeStart == nil {
+                    marqueeStart = value.startLocation
+                    if model.isSelecting == false { model.beginSelecting() }
+                    marqueeBase = model.selectedAssetIDs
+                }
+                guard let start = marqueeStart else { return }
+                let rect = CGRect(
+                    x: min(start.x, value.location.x),
+                    y: min(start.y, value.location.y),
+                    width: abs(value.location.x - start.x),
+                    height: abs(value.location.y - start.y)
+                )
+                marquee = rect
+                let touched = Set(cellFrames.frames.compactMap { id, frame in
+                    frame.intersects(rect) ? id : nil
+                })
+                model.selectedAssetIDs = (marqueeBase ?? []).union(touched)
+            }
+            .onEnded { _ in
+                marquee = nil
+                marqueeStart = nil
+                marqueeBase = nil
+            }
+    }
+    #endif
 
     private var cellSize: CGFloat {
         min(thumbnailSize, max(80, gridWidth - 24))
@@ -15,13 +73,35 @@ struct LibraryGridView: View {
         [GridItem(.adaptive(minimum: cellSize, maximum: cellSize + 48), spacing: 8)]
     }
 
+    private static let initialPages = 3
+
+    /// Roughly one screen of cells at the current thumbnail size.
+    private var pageSize: Int {
+        let columnCount = max(1, Int((gridWidth - 24) / (cellSize + 8)))
+        return max(48, columnCount * 6)
+    }
+
+    /// Changes whenever the list switches to a different set of items, so paging starts over.
+    private var listKey: String {
+        [
+            model.selectedSourceId?.uuidString ?? "",
+            model.browserPath,
+            String(model.showingFavorites),
+            model.selectedFavoriteCategoryId?.uuidString ?? "",
+            "\(model.kindFilter)",
+        ].joined(separator: "|")
+    }
+
     var body: some View {
         ScrollViewReader { proxy in
         ScrollView {
             Color.clear
                 .frame(height: 0)
                 .id("library-top")
-            if model.visibleAssets.isEmpty {
+            let assets = model.visibleAssets
+            let limit = loadedPages * pageSize
+            let loadMoreID: UUID? = assets.count > limit ? assets[max(0, limit - pageSize)].id : nil
+            if assets.isEmpty {
                 ContentUnavailableView(
                     emptyTitle,
                     systemImage: emptySymbol,
@@ -30,17 +110,38 @@ struct LibraryGridView: View {
                 .frame(maxWidth: .infinity, minHeight: 280)
             } else {
                 LazyVGrid(columns: columns, spacing: 16) {
-                    ForEach(model.visibleAssets) { asset in
+                    ForEach(assets.prefix(limit)) { asset in
                         Button {
                             if model.isSelecting {
                                 model.toggleAssetSelection(asset)
                             } else {
-                                model.selectedAsset = asset
+                                Task { await model.openFromGrid(asset) }
                             }
                         } label: {
-                            AssetCell(asset: asset)
+                            AssetCell(
+                                asset: asset,
+                                library: model.library,
+                                isSelecting: model.isSelecting,
+                                isSelected: model.isSelecting
+                                    ? model.selectedAssetIDs.contains(asset.id)
+                                    : model.selectedAsset?.id == asset.id,
+                                isFavorite: model.favoriteIDs.contains(asset.id)
+                            )
+                            .equatable()
+                                #if os(macOS)
+                                .background(GeometryReader { geo in
+                                    Color.clear.preference(
+                                        key: CellFrameKey.self,
+                                        value: [asset.id: geo.frame(in: .named("libraryGrid"))]
+                                    )
+                                })
+                                #endif
                         }
                         .buttonStyle(.plain)
+                        .onAppear {
+                            // Scrolled close to the end of what is built: add the next page.
+                            if asset.id == loadMoreID { loadedPages += 1 }
+                        }
                         .contextMenu {
                             if model.isSelecting == false {
                                 Button("選取") {
@@ -53,16 +154,65 @@ struct LibraryGridView: View {
                                 Menu("分類") {
                                     FavoriteCategoryMenuContent(asset: asset)
                                 }
+                                Divider()
+                                Menu("移動到") {
+                                    MoveDestinationMenuContent(
+                                        onSelect: { url in
+                                            Task { await model.moveAssets(ids: [asset.id], to: url) }
+                                        },
+                                        onBrowse: {
+                                            moveTargetIDs = [asset.id]
+                                            pickingMoveFolder = true
+                                        },
+                                        onEditFavorites: {
+                                            #if os(macOS)
+                                            openSettings()
+                                            #endif
+                                        }
+                                    )
+                                }
+                                Button("刪除", role: .destructive) {
+                                    assetPendingTrash = asset
+                                }
+                            } else {
+                                Menu("移動已選項目到") {
+                                    MoveDestinationMenuContent(
+                                        onSelect: { url in
+                                            Task { await model.moveSelectedAssets(to: url) }
+                                        },
+                                        onBrowse: {
+                                            moveTargetIDs = Array(model.selectedAssetIDs)
+                                            pickingMoveFolder = true
+                                        },
+                                        onEditFavorites: {
+                                            #if os(macOS)
+                                            openSettings()
+                                            #endif
+                                        }
+                                    )
+                                }
+                                Button("刪除已選項目", role: .destructive) {
+                                    model.confirmTrashSelection = true
+                                }
                             }
                         }
                     }
                 }
+                #if os(macOS)
+                .coordinateSpace(name: "libraryGrid")
+                .onPreferenceChange(CellFrameKey.self) { cellFrames.frames = $0 }
+                .overlay(alignment: .topLeading) { marqueeOverlay }
+                .simultaneousGesture(marqueeGesture)
+                #endif
                 .padding(16)
             }
         }
         .onChange(of: model.browserPath) { _, _ in
             if model.isSelecting { model.cancelSelecting() }
             proxy.scrollTo("library-top", anchor: .top)
+        }
+        .onChange(of: listKey) { _, _ in
+            loadedPages = Self.initialPages
         }
         }
         .background {
@@ -84,7 +234,18 @@ struct LibraryGridView: View {
             if model.isSelecting {
                 SelectionActionBar(
                     onSelectAll: { model.selectAllVisible() },
-                    onMove: { pickingMoveFolder = true },
+                    onMoveTo: { url in
+                        Task { await model.moveSelectedAssets(to: url) }
+                    },
+                    onBrowseMove: {
+                        moveTargetIDs = Array(model.selectedAssetIDs)
+                        pickingMoveFolder = true
+                    },
+                    onEditMoveFavorites: {
+                        #if os(macOS)
+                        openSettings()
+                        #endif
+                    },
                     onTrash: { model.confirmTrashSelection = true },
                     onDone: { model.cancelSelecting() }
                 )
@@ -96,12 +257,32 @@ struct LibraryGridView: View {
             isPresented: $model.confirmTrashSelection,
             titleVisibility: .visible
         ) {
-            Button("移到垃圾桶", role: .destructive) {
+            Button("刪除檔案", role: .destructive) {
                 Task { await model.trashSelectedAssets() }
             }
             Button("取消", role: .cancel) {}
         } message: {
-            Text("檔案會移到系統垃圾桶，也可以從那裡救回來。")
+            Text("會先移到系統垃圾桶；若在 NAS 上不支援，則會直接刪除檔案。")
+        }
+        .confirmationDialog(
+            "要刪除「\(assetPendingTrash?.displayName ?? "這個檔案")」嗎？",
+            isPresented: Binding(
+                get: { assetPendingTrash != nil },
+                set: { if $0 == false { assetPendingTrash = nil } }
+            ),
+            titleVisibility: .visible
+        ) {
+            Button("刪除檔案", role: .destructive) {
+                if let id = assetPendingTrash?.id {
+                    Task { await model.trashAssets(ids: [id]) }
+                }
+                assetPendingTrash = nil
+            }
+            Button("取消", role: .cancel) {
+                assetPendingTrash = nil
+            }
+        } message: {
+            Text("會先移到系統垃圾桶；若在 NAS 上不支援，則會直接刪除檔案。")
         }
         .fileImporter(
             isPresented: $pickingMoveFolder,
@@ -110,7 +291,17 @@ struct LibraryGridView: View {
         ) { result in
             if case .success(let urls) = result, let url = urls.first {
                 _ = url.startAccessingSecurityScopedResource()
-                Task { await model.moveSelectedAssets(to: url) }
+                let ids = moveTargetIDs
+                moveTargetIDs = []
+                Task {
+                    if model.isSelecting, ids == Array(model.selectedAssetIDs) {
+                        await model.moveSelectedAssets(to: url)
+                    } else {
+                        await model.moveAssets(ids: ids, to: url)
+                    }
+                }
+            } else {
+                moveTargetIDs = []
             }
         }
         #if os(iOS)
@@ -266,7 +457,9 @@ private struct LibraryScrollChrome: ViewModifier {
 private struct SelectionActionBar: View {
     @EnvironmentObject private var model: AppModel
     var onSelectAll: () -> Void
-    var onMove: () -> Void
+    var onMoveTo: (URL) -> Void
+    var onBrowseMove: () -> Void
+    var onEditMoveFavorites: () -> Void
     var onTrash: () -> Void
     var onDone: () -> Void
 
@@ -278,8 +471,14 @@ private struct SelectionActionBar: View {
             Spacer(minLength: 0)
             Button("全選", action: onSelectAll)
                 .disabled(model.visibleAssets.isEmpty)
-            Button("移動", action: onMove)
-                .disabled(model.selectedAssetIDs.isEmpty || model.isBusy)
+            Menu("移動") {
+                MoveDestinationMenuContent(
+                    onSelect: onMoveTo,
+                    onBrowse: onBrowseMove,
+                    onEditFavorites: onEditMoveFavorites
+                )
+            }
+            .disabled(model.selectedAssetIDs.isEmpty || model.isBusy)
             Button("刪除", role: .destructive, action: onTrash)
                 .disabled(model.selectedAssetIDs.isEmpty || model.isBusy)
             Button("完成", action: onDone)
@@ -297,15 +496,50 @@ private struct SelectionActionBar: View {
     }
 }
 
-struct AssetCell: View {
+#if os(macOS)
+/// Holds the latest cell frames without triggering view updates.
+final class CellFrameBox {
+    var frames: [UUID: CGRect] = [:]
+}
+
+struct CellFrameKey: PreferenceKey {
+    static var defaultValue: [UUID: CGRect] = [:]
+    static func reduce(value: inout [UUID: CGRect], nextValue: () -> [UUID: CGRect]) {
+        value.merge(nextValue()) { _, new in new }
+    }
+}
+#endif
+
+/// One grid cell. It takes plain values instead of watching `AppModel`, so a change elsewhere
+/// (status text, another cell's selection) doesn't re-render every cell on screen.
+struct AssetCell: View, Equatable {
     let asset: MediaAsset
-    @EnvironmentObject private var model: AppModel
+    let library: LibraryService
+    let isSelecting: Bool
+    let isSelected: Bool
+    let isFavorite: Bool
     @State private var thumbnail: Image?
 
+    init(asset: MediaAsset, library: LibraryService, isSelecting: Bool, isSelected: Bool, isFavorite: Bool) {
+        self.asset = asset
+        self.library = library
+        self.isSelecting = isSelecting
+        self.isSelected = isSelected
+        self.isFavorite = isFavorite
+        // A poster seen before is ready for the first draw: no empty frame, no reload.
+        let cached = ThumbnailImageLoader.shared.cachedImage(for: asset.id)
+        _thumbnail = State(initialValue: cached.map { Image(platformImage: $0) })
+    }
+
+    static func == (lhs: AssetCell, rhs: AssetCell) -> Bool {
+        lhs.asset == rhs.asset
+            && lhs.isSelecting == rhs.isSelecting
+            && lhs.isSelected == rhs.isSelected
+            && lhs.isFavorite == rhs.isFavorite
+    }
+
     var body: some View {
-        let selected = model.isSelecting
-            ? model.selectedAssetIDs.contains(asset.id)
-            : model.selectedAsset?.id == asset.id
+        let selected = isSelected
         VStack(alignment: .leading, spacing: 8) {
             ZStack {
                 RoundedRectangle(cornerRadius: 12)
@@ -334,7 +568,7 @@ struct AssetCell: View {
                 }
             }
             .overlay(alignment: .topLeading) {
-                if model.isSelecting {
+                if isSelecting {
                     Image(systemName: selected ? "checkmark.circle.fill" : "circle")
                         .font(.title3)
                         .symbolRenderingMode(.palette)
@@ -343,7 +577,7 @@ struct AssetCell: View {
                 }
             }
             .overlay(alignment: .topTrailing) {
-                if model.favoriteIDs.contains(asset.id) {
+                if isFavorite {
                     Image(systemName: "heart.fill")
                         .font(.caption2)
                         .foregroundStyle(.white)
@@ -357,7 +591,7 @@ struct AssetCell: View {
                 RoundedRectangle(cornerRadius: 12)
                     .strokeBorder(selected ? ShelfTheme.accent : Color.clear, lineWidth: 2)
             }
-            .opacity(model.isSelecting && selected == false ? 0.72 : 1)
+            .opacity(isSelecting && selected == false ? 0.72 : 1)
 
             VStack(alignment: .leading, spacing: 2) {
                 Text(asset.displayName)
@@ -371,11 +605,33 @@ struct AssetCell: View {
                     .lineLimit(1)
             }
         }
-        .task(id: model.thumbnailPass) {
-            guard thumbnail == nil else { return }
-            guard let path = await model.library.thumbPath(assetId: asset.id, variant: .grid) else { return }
-            thumbnail = image(at: path)
+        .id(asset.id)
+        .task(id: asset.id) {
+            await loadThumbnail()
         }
+        .onReceive(NotificationCenter.default.publisher(for: .mediaShelfThumbnailsUpdated)) { note in
+            if let ids = note.userInfo?["ids"] as? Set<UUID> {
+                guard ids.contains(asset.id) else { return }
+            } else if thumbnail != nil {
+                return
+            }
+            Task { await loadThumbnail() }
+        }
+    }
+
+    /// Reads the poster off the main thread (and from the cache when it was seen before).
+    private func loadThumbnail() async {
+        if let cached = ThumbnailImageLoader.shared.cachedImage(for: asset.id) {
+            thumbnail = Image(platformImage: cached)
+            return
+        }
+        guard let path = await library.thumbPath(assetId: asset.id, variant: .grid),
+              let loaded = await ThumbnailImageLoader.shared.image(for: asset.id, path: path)
+        else {
+            thumbnail = nil
+            return
+        }
+        thumbnail = Image(platformImage: loaded)
     }
 
     private var durationLabel: String {
@@ -392,22 +648,11 @@ struct AssetCell: View {
 
     private var subtitle: String {
         let parent = (asset.relativePath as NSString).deletingLastPathComponent
-        if parent.isEmpty || parent == "." {
-            return asset.kind == .video ? "影片" : "相片"
-        }
-        return (parent as NSString).lastPathComponent
-    }
-
-    private func image(at path: String) -> Image? {
-        let url = URL(fileURLWithPath: path)
-        guard url.pathExtension.lowercased() == "jpg" else { return nil }
-        #if os(macOS)
-        guard let image = NSImage(contentsOf: url) else { return nil }
-        return Image(nsImage: image)
-        #else
-        guard let image = UIImage(contentsOfFile: path) else { return nil }
-        return Image(uiImage: image)
-        #endif
+        let place = (parent.isEmpty || parent == ".")
+            ? (asset.kind == .video ? "影片" : "相片")
+            : (parent as NSString).lastPathComponent
+        guard let size = asset.formattedByteSize else { return place }
+        return "\(place) · \(size)"
     }
 }
 

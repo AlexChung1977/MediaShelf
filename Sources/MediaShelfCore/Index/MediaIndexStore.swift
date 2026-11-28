@@ -5,10 +5,14 @@ import Foundation
 public actor MediaIndexStore {
     private var sources: [UUID: MediaSourceConfig] = [:]
     private var assets: [UUID: MediaAsset] = [:]
+    /// "sourceId|relativePath" → asset id, so finding an item by path doesn't scan every asset.
+    /// Kept in step with `assets`: change assets only through `upsertAsset` and `dropAsset`.
+    private var assetIDByPath: [String: UUID] = [:]
     private var thumbs: [UUID: ThumbRecord] = [:]
     private var favorites: [UUID] = []
     private var favoriteCategories: [FavoriteCategory] = []
     private var inboxCategoryID: UUID?
+    private var sourceOrder: [UUID] = []
     private let fileURL: URL?
 
     public init(fileURL: URL? = nil) {
@@ -21,10 +25,30 @@ public actor MediaIndexStore {
         let decoded = try JSONDecoder().decode(Snapshot.self, from: data)
         sources = Dictionary(uniqueKeysWithValues: decoded.sources.map { ($0.id, $0) })
         assets = Dictionary(uniqueKeysWithValues: decoded.assets.map { ($0.id, $0) })
+        assetIDByPath = Dictionary(
+            decoded.assets.map { (Self.pathKey($0), $0.id) },
+            uniquingKeysWith: { _, latest in latest }
+        )
         thumbs = Dictionary(uniqueKeysWithValues: decoded.thumbs.map { ($0.id, $0) })
+        // Only grid posters are ever generated or shown. Older builds also queued tiny/preview
+        // records that never finished, which bloated the index and every save.
+        let beforeCount = thumbs.count
+        thumbs = thumbs.filter { $0.value.variant == .grid }
+        if thumbs.count != beforeCount { scheduleSave() }
         favorites = decoded.favorites.filter { assets[$0] != nil }
         favoriteCategories = decoded.favoriteCategories
         inboxCategoryID = decoded.inboxCategoryID
+        if decoded.sourceOrder.isEmpty {
+            sourceOrder = decoded.sources
+                .sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
+                .map(\.id)
+        } else {
+            sourceOrder = decoded.sourceOrder.filter { sources[$0] != nil }
+            let known = Set(sourceOrder)
+            for id in decoded.sources.map(\.id) where known.contains(id) == false && sources[id] != nil {
+                sourceOrder.append(id)
+            }
+        }
         if favoriteCategories.isEmpty, favorites.isEmpty == false {
             let inbox = FavoriteCategory(name: "未分類", assetIDs: favorites)
             favoriteCategories = [inbox]
@@ -45,6 +69,26 @@ public actor MediaIndexStore {
         pruneFavorites()
     }
 
+    private var deferredSave: Task<Void, Never>?
+
+    /// Writes the index after a quiet period instead of on every background batch.
+    /// The whole index is rewritten on each save, so thumbnail jobs must not call `save()` per item.
+    public func scheduleSave(after delay: Duration = .seconds(30)) {
+        guard deferredSave == nil else { return }
+        deferredSave = Task {
+            do { try await Task.sleep(for: delay) } catch { return }
+            self.deferredSave = nil
+            try? self.save()
+        }
+    }
+
+    /// Writes any deferred changes now. Call before the app quits.
+    public func flush() throws {
+        deferredSave?.cancel()
+        deferredSave = nil
+        try save()
+    }
+
     public func save() throws {
         guard let fileURL else { return }
         pruneFavorites()
@@ -54,7 +98,8 @@ public actor MediaIndexStore {
             thumbs: Array(thumbs.values),
             favorites: favorites,
             favoriteCategories: favoriteCategories,
-            inboxCategoryID: inboxCategoryID
+            inboxCategoryID: inboxCategoryID,
+            sourceOrder: sourceOrder
         )
         let data = try JSONEncoder().encode(snapshot)
         try FileManager.default.createDirectory(
@@ -68,6 +113,17 @@ public actor MediaIndexStore {
 
     public func upsertSource(_ source: MediaSourceConfig) {
         sources[source.id] = source
+        if sourceOrder.contains(source.id) == false {
+            sourceOrder.append(source.id)
+        }
+    }
+
+    public func reorderSources(_ ids: [UUID]) {
+        let known = Set(sources.keys)
+        sourceOrder = ids.filter { known.contains($0) }
+        for id in sources.keys where sourceOrder.contains(id) == false {
+            sourceOrder.append(id)
+        }
     }
 
     public func thumbFilePaths(sourceId: UUID) -> [String] {
@@ -80,10 +136,11 @@ public actor MediaIndexStore {
 
     public func deleteSource(id: UUID) {
         sources.removeValue(forKey: id)
+        sourceOrder.removeAll { $0 == id }
         let assetIds = assets.values.filter { $0.sourceId == id }.map(\.id)
         let removed = Set(assetIds)
         for assetId in assetIds {
-            assets.removeValue(forKey: assetId)
+            dropAsset(assetId)
         }
         thumbs = thumbs.filter { removed.contains($0.value.assetId) == false }
         for assetId in removed {
@@ -92,7 +149,12 @@ public actor MediaIndexStore {
     }
 
     public func allSources() -> [MediaSourceConfig] {
-        sources.values.sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
+        let ordered = sourceOrder.compactMap { sources[$0] }
+        let known = Set(ordered.map(\.id))
+        let extras = sources.values
+            .filter { known.contains($0.id) == false }
+            .sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
+        return ordered + extras
     }
 
     public func source(id: UUID) -> MediaSourceConfig? {
@@ -102,7 +164,23 @@ public actor MediaIndexStore {
     // MARK: Assets
 
     public func upsertAsset(_ asset: MediaAsset) {
+        // A moved asset keeps its id but gets a new path; forget the old path first.
+        if let old = assets[asset.id], Self.pathKey(old) != Self.pathKey(asset) {
+            assetIDByPath.removeValue(forKey: Self.pathKey(old))
+        }
         assets[asset.id] = asset
+        assetIDByPath[Self.pathKey(asset)] = asset.id
+    }
+
+    private func dropAsset(_ id: UUID) {
+        guard let removed = assets.removeValue(forKey: id) else { return }
+        if assetIDByPath[Self.pathKey(removed)] == id {
+            assetIDByPath.removeValue(forKey: Self.pathKey(removed))
+        }
+    }
+
+    private static func pathKey(_ asset: MediaAsset) -> String {
+        "\(asset.sourceId.uuidString)|\(asset.relativePath)"
     }
 
     public func asset(id: UUID) -> MediaAsset? {
@@ -124,20 +202,24 @@ public actor MediaIndexStore {
     }
 
     public func findAsset(sourceId: UUID, relativePath: String) -> MediaAsset? {
-        assets.values.first { $0.sourceId == sourceId && $0.relativePath == relativePath }
+        guard let id = assetIDByPath["\(sourceId.uuidString)|\(relativePath)"] else { return nil }
+        return assets[id]
     }
 
-    public func removeMissingAssets(sourceId: UUID, keepingPaths: Set<String>) {
+    @discardableResult
+    public func removeMissingAssets(sourceId: UUID, keepingPaths: Set<String>) -> [(id: UUID, thumbPaths: [String])] {
         let stale = assets.values.filter { $0.sourceId == sourceId && keepingPaths.contains($0.relativePath) == false }
+        var removed: [(id: UUID, thumbPaths: [String])] = []
+        removed.reserveCapacity(stale.count)
         for asset in stale {
-            assets.removeValue(forKey: asset.id)
-            thumbs = thumbs.filter { $0.value.assetId != asset.id }
-            forgetAsset(asset.id)
+            let paths = removeAsset(id: asset.id)
+            removed.append((asset.id, paths))
         }
+        return removed
     }
 
     public func removeAsset(id: UUID) -> [String] {
-        assets.removeValue(forKey: id)
+        dropAsset(id)
         let paths = thumbs.values.compactMap { record -> String? in
             guard record.assetId == id else { return nil }
             return record.filePath
@@ -323,9 +405,10 @@ public actor MediaIndexStore {
         var favorites: [UUID]
         var favoriteCategories: [FavoriteCategory]
         var inboxCategoryID: UUID?
+        var sourceOrder: [UUID]
 
         enum CodingKeys: String, CodingKey {
-            case sources, assets, thumbs, favorites, favoriteCategories, inboxCategoryID
+            case sources, assets, thumbs, favorites, favoriteCategories, inboxCategoryID, sourceOrder
         }
 
         init(
@@ -334,7 +417,8 @@ public actor MediaIndexStore {
             thumbs: [ThumbRecord],
             favorites: [UUID],
             favoriteCategories: [FavoriteCategory] = [],
-            inboxCategoryID: UUID? = nil
+            inboxCategoryID: UUID? = nil,
+            sourceOrder: [UUID] = []
         ) {
             self.sources = sources
             self.assets = assets
@@ -342,6 +426,7 @@ public actor MediaIndexStore {
             self.favorites = favorites
             self.favoriteCategories = favoriteCategories
             self.inboxCategoryID = inboxCategoryID
+            self.sourceOrder = sourceOrder
         }
 
         init(from decoder: Decoder) throws {
@@ -352,6 +437,7 @@ public actor MediaIndexStore {
             favorites = try container.decodeIfPresent([UUID].self, forKey: .favorites) ?? []
             favoriteCategories = try container.decodeIfPresent([FavoriteCategory].self, forKey: .favoriteCategories) ?? []
             inboxCategoryID = try container.decodeIfPresent(UUID.self, forKey: .inboxCategoryID)
+            sourceOrder = try container.decodeIfPresent([UUID].self, forKey: .sourceOrder) ?? []
         }
 
         func encode(to encoder: Encoder) throws {
@@ -362,6 +448,7 @@ public actor MediaIndexStore {
             try container.encode(favorites, forKey: .favorites)
             try container.encode(favoriteCategories, forKey: .favoriteCategories)
             try container.encodeIfPresent(inboxCategoryID, forKey: .inboxCategoryID)
+            try container.encode(sourceOrder, forKey: .sourceOrder)
         }
     }
 }

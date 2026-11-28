@@ -50,7 +50,7 @@ struct BrowserPane: View {
             if model.showingFavorites {
                 List(model.snapshot.assets) { asset in
                     Button {
-                        model.selectedAsset = asset
+                        model.presentPlayer(asset)
                     } label: {
                         Label(asset.displayName, systemImage: asset.kind == .video ? "video" : "photo")
                     }

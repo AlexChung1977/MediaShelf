@@ -3,10 +3,15 @@ import AppKit
 import Foundation
 import Network
 
-/// Mounts an SMB volume when a library folder lives under `/Volumes/<share>` and that disk is absent.
+/// Ensures `/Volumes/<share>` paths used by library sources are mounted.
+/// Prefers share→host hints, then UserDefaults `smbMountHosts`, then Bonjour `_smb._tcp`.
 actor NASVolumeMount {
     static let shared = NASVolumeMount()
     private var attempted: Set<String> = []
+
+    func clearAttempts() {
+        attempted.removeAll()
+    }
 
     func ensureMounted(rootPath: String) async -> Bool {
         let path = Self.filePath(rootPath)
@@ -16,17 +21,59 @@ actor NASVolumeMount {
         guard pieces.count >= 2, pieces[0] == "Volumes" else { return false }
         let share = pieces[1]
         let volume = "/Volumes/\(share)"
-        if FileManager.default.fileExists(atPath: volume) { return FileManager.default.fileExists(atPath: path) }
-        if attempted.contains(volume) { return FileManager.default.fileExists(atPath: path) }
+        if FileManager.default.fileExists(atPath: volume) {
+            return FileManager.default.fileExists(atPath: path)
+        }
+        if attempted.contains(volume) {
+            return FileManager.default.fileExists(atPath: path)
+        }
         attempted.insert(volume)
 
-        let hosts = await Self.discoverSMBHosts()
+        var hosts = Self.hosts(forShare: share)
+        let discovered = await Self.discoverSMBHosts()
+        for host in discovered where hosts.contains(where: { $0.caseInsensitiveCompare(host) == .orderedSame }) == false {
+            hosts.append(host)
+        }
+
+        var mounted = false
         for host in hosts {
-            if await Self.mount(host: host, share: share), FileManager.default.fileExists(atPath: path) {
-                return true
+            if await Self.mount(host: host, share: share) {
+                if FileManager.default.fileExists(atPath: path) || FileManager.default.fileExists(atPath: volume) {
+                    mounted = true
+                    break
+                }
+            }
+            if FileManager.default.fileExists(atPath: volume) {
+                mounted = true
+                break
             }
         }
+
+        if mounted == false {
+            // Allow a later Connect / relaunch to try again.
+            attempted.remove(volume)
+        }
         return FileManager.default.fileExists(atPath: path)
+            || (mounted && FileManager.default.fileExists(atPath: volume))
+    }
+
+    /// Mount every distinct `/Volumes/<share>` referenced by the given roots.
+    func ensureMounted(roots: [String]) async -> [String: Bool] {
+        clearAttempts()
+        var uniqueShares: [String: String] = [:]
+        for root in roots {
+            let path = Self.filePath(root)
+            guard path.hasPrefix("/Volumes/") else { continue }
+            let pieces = path.split(separator: "/").map(String.init)
+            guard pieces.count >= 2 else { continue }
+            let share = pieces[1]
+            uniqueShares[share] = "/Volumes/\(share)"
+        }
+        var results: [String: Bool] = [:]
+        for (share, volume) in uniqueShares.sorted(by: { $0.key < $1.key }) {
+            results[share] = await ensureMounted(rootPath: volume)
+        }
+        return results
     }
 
     private static func filePath(_ root: String) -> String {
@@ -34,6 +81,56 @@ actor NASVolumeMount {
             return URL(string: root)?.path ?? root
         }
         return root
+    }
+
+    /// Hosts to try for a given share name, most specific first.
+    private static func hosts(forShare share: String) -> [String] {
+        var hosts: [String] = []
+        for host in shareHostHints()[share] ?? [] {
+            appendUnique(&hosts, host)
+        }
+        for host in configuredHosts() {
+            appendUnique(&hosts, host)
+        }
+        return hosts
+    }
+
+    /// Known share → SMB host. Override with UserDefaults `smbShareHosts` JSON:
+    /// `{"PN40-W11-D":["alex-pn40-w11.local"],"home":["Alex-NAS.local"]}`
+    private static func shareHostHints() -> [String: [String]] {
+        var hints: [String: [String]] = [
+            "PN40-W11-D": ["alex-pn40-w11.local", "alex-pn40-w11"],
+            "home": ["Alex-NAS.local", "Alex-NAS"],
+            "video": ["Alex-NAS.local", "Alex-NAS"],
+        ]
+        if let data = UserDefaults.standard.data(forKey: "smbShareHosts"),
+           let decoded = try? JSONDecoder().decode([String: [String]].self, from: data) {
+            for (share, hosts) in decoded {
+                hints[share] = hosts
+            }
+        } else if let raw = UserDefaults.standard.dictionary(forKey: "smbShareHosts") as? [String: [String]] {
+            for (share, hosts) in raw {
+                hints[share] = hosts
+            }
+        }
+        return hints
+    }
+
+    /// Comma-separated hosts, e.g. `Alex-NAS.local,alex-pn40-w11.local`.
+    private static func configuredHosts() -> [String] {
+        let raw = UserDefaults.standard.string(forKey: "smbMountHosts")
+            ?? "Alex-NAS.local,alex-pn40-w11.local"
+        return raw
+            .split(separator: ",")
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { $0.isEmpty == false }
+    }
+
+    private static func appendUnique(_ hosts: inout [String], _ host: String) {
+        let trimmed = host.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.isEmpty == false else { return }
+        if hosts.contains(where: { $0.caseInsensitiveCompare(trimmed) == .orderedSame }) { return }
+        hosts.append(trimmed)
     }
 
     private static func discoverSMBHosts() async -> [String] {
@@ -62,7 +159,7 @@ actor NASVolumeMount {
                 }
             }
             browser.start(queue: .global(qos: .userInitiated))
-            DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + 3) {
+            DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + 2.5) {
                 gate.resume {
                     browser.cancel()
                     continuation.resume(returning: [])
@@ -78,20 +175,26 @@ actor NASVolumeMount {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
         process.arguments = ["-e", "mount volume \"\(target)\""]
-        let pipe = Pipe()
-        process.standardError = pipe
-        process.standardOutput = pipe
+        process.standardOutput = FileHandle.nullDevice
+        process.standardError = FileHandle.nullDevice
         do {
             try process.run()
         } catch {
             return false
         }
-        process.waitUntilExit()
+        for _ in 0..<40 {
+            if process.isRunning == false { break }
+            if FileManager.default.fileExists(atPath: volume) {
+                if process.isRunning { process.terminate() }
+                return true
+            }
+            try? await Task.sleep(for: .milliseconds(250))
+        }
+        if process.isRunning { process.terminate() }
         if FileManager.default.fileExists(atPath: volume) { return true }
         guard let url = URL(string: target) else { return false }
         _ = await MainActor.run { NSWorkspace.shared.open(url) }
-        for _ in 0..<80 {
-            if FileManager.default.fileExists(atPath: volume) { return true }
+        for _ in 0..<40 where FileManager.default.fileExists(atPath: volume) == false {
             try? await Task.sleep(for: .milliseconds(250))
         }
         return FileManager.default.fileExists(atPath: volume)

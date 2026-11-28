@@ -77,20 +77,36 @@ public enum MediaImaging {
         let generator = AVAssetImageGenerator(asset: asset)
         generator.appliesPreferredTrackTransform = true
         generator.maximumSize = CGSize(width: maxEdge, height: maxEdge)
-        generator.requestedTimeToleranceBefore = CMTime(seconds: 2, preferredTimescale: 600)
-        generator.requestedTimeToleranceAfter = CMTime(seconds: 2, preferredTimescale: 600)
+        generator.requestedTimeToleranceBefore = CMTime(seconds: 1.5, preferredTimescale: 600)
+        generator.requestedTimeToleranceAfter = CMTime(seconds: 1.5, preferredTimescale: 600)
         if #available(macOS 15, iOS 18, *) {
             generator.dynamicRangePolicy = .forceSDR
         }
+        var fallback: Data?
         for seconds in posterTimes(duration: duration?.seconds) {
             let time = CMTime(seconds: seconds, preferredTimescale: 600)
             guard let (image, _) = try? await generator.image(at: time) else { continue }
             let frame = flattenedSDR(image) ?? image
-            if let jpeg = jpegData(from: frame, quality: 0.8) {
-                return jpeg
+            guard let jpeg = jpegData(from: frame, quality: 0.8) else { continue }
+            if isMostlyBlank(frame) {
+                if fallback == nil { fallback = jpeg }
+                continue
             }
+            return jpeg
         }
-        return FFmpegFrames.posterJPEG(url: url, maxEdge: maxEdge)
+        if let ffmpeg = FFmpegFrames.posterJPEG(url: url, maxEdge: maxEdge) {
+            return ffmpeg
+        }
+        return fallback
+    }
+
+    /// True when a saved poster JPEG is nearly all black or all white.
+    public static func posterJPEGIsMostlyBlank(_ data: Data) -> Bool {
+        guard data.starts(with: [0xFF, 0xD8]),
+              let source = CGImageSourceCreateWithData(data as CFData, nil),
+              let image = CGImageSourceCreateImageAtIndex(source, 0, nil)
+        else { return false }
+        return isMostlyBlank(image)
     }
 
     /// Decode a still for the viewer. HDR expands above reference white only when requested.
@@ -183,18 +199,63 @@ public enum MediaImaging {
         return jpegData(from: image, quality: 0.82)
     }
 
-    /// Times that usually hold a real picture: past a black lead-in, then earlier fallbacks.
+    /// Times that usually hold a real picture: past a black/white lead-in, then earlier fallbacks.
     private static func posterTimes(duration seconds: Double?) -> [Double] {
         guard let seconds, seconds.isFinite, seconds > 0.05 else { return [0] }
         let end = max(seconds - 0.05, 0)
-        let times = [min(1, seconds * 0.5), min(seconds * 0.1, end), min(3, end), 0]
+        let times = [
+            min(max(seconds * 0.25, 0.5), end),
+            min(1, end),
+            min(seconds * 0.1, end),
+            min(3, end),
+            min(max(seconds * 0.5, 0), end),
+            min(5, end),
+            0,
+        ]
         var unique: [Double] = []
         for time in times where time >= 0 && time <= end {
-            if unique.contains(where: { abs($0 - time) < 0.05 }) == false {
+            if unique.contains(where: { abs($0 - time) < 0.08 }) == false {
                 unique.append(time)
             }
         }
         return unique.isEmpty ? [0] : unique
+    }
+
+    /// Samples a coarse grid; rejects near-solid black or white frames (fade-in / flash / empty slate).
+    static func isMostlyBlank(_ image: CGImage) -> Bool {
+        let sampleEdge = 32
+        guard let space = CGColorSpace(name: CGColorSpace.sRGB),
+              let context = CGContext(
+                data: nil,
+                width: sampleEdge,
+                height: sampleEdge,
+                bitsPerComponent: 8,
+                bytesPerRow: sampleEdge * 4,
+                space: space,
+                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+              )
+        else { return false }
+        context.interpolationQuality = .low
+        context.draw(image, in: CGRect(x: 0, y: 0, width: sampleEdge, height: sampleEdge))
+        guard let data = context.data else { return false }
+        let bytes = data.bindMemory(to: UInt8.self, capacity: sampleEdge * sampleEdge * 4)
+        var sum = 0.0
+        var sumSquares = 0.0
+        let count = Double(sampleEdge * sampleEdge)
+        for i in 0..<(sampleEdge * sampleEdge) {
+            let o = i * 4
+            let luma = 0.2126 * Double(bytes[o]) + 0.7152 * Double(bytes[o + 1]) + 0.0722 * Double(bytes[o + 2])
+            sum += luma
+            sumSquares += luma * luma
+        }
+        let mean = sum / count
+        let variance = max(0, sumSquares / count - mean * mean)
+        // Flat black fade, flat white flash, or nearly empty ProRes alpha slate.
+        if variance < 180 {
+            if mean < 18 || mean > 235 { return true }
+        }
+        if variance < 40 { return true }
+        return false
     }
 
     private static func flattenedSDR(_ image: CGImage) -> CGImage? {
