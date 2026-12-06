@@ -70,6 +70,7 @@ enum PlayerWindowBridge {
         guard size.width > 0, size.height > 0,
               let window = NSApp.windows.first(where: { isPlayerWindow($0) }),
               window.styleMask.contains(.fullScreen) == false,
+              isFillScreen(window) == false,
               let visible = (window.screen ?? NSScreen.main)?.visibleFrame
         else { return }
         let minimumWidth: CGFloat = 640
@@ -85,6 +86,79 @@ enum PlayerWindowBridge {
         frame.origin.x = min(max(frame.origin.x, visible.minX), visible.maxX - frame.width)
         frame.origin.y = min(max(frame.origin.y, visible.minY), visible.maxY - frame.height)
         window.setFrame(frame, display: true, animate: true)
+    }
+
+    private struct SavedWindowState {
+        var frame: NSRect
+        var titleVisibility: NSWindow.TitleVisibility
+        var titlebarAppearsTransparent: Bool
+        var fullSizeContent: Bool
+        var trafficLightsHidden: [NSWindow.ButtonType: Bool]
+    }
+    @MainActor private static var savedFillScreenState: [ObjectIdentifier: SavedWindowState] = [:]
+
+    @MainActor
+    static func isFillScreen(_ window: NSWindow) -> Bool {
+        savedFillScreenState[ObjectIdentifier(window)] != nil
+    }
+
+    /// Fills the current screen with a borderless window without entering a native macOS
+    /// full-screen Space (which can stall WindowServer / trap Cmd+Opt+Esc on GPU hangs).
+    @MainActor
+    static func enterFillScreen(_ window: NSWindow) {
+        let key = ObjectIdentifier(window)
+        guard savedFillScreenState[key] == nil,
+              let screen = window.screen ?? NSScreen.main
+        else { return }
+        let buttons: [NSWindow.ButtonType] = [.closeButton, .miniaturizeButton, .zoomButton]
+        var hidden: [NSWindow.ButtonType: Bool] = [:]
+        for type in buttons {
+            hidden[type] = window.standardWindowButton(type)?.isHidden ?? false
+        }
+        savedFillScreenState[key] = SavedWindowState(
+            frame: window.frame,
+            titleVisibility: window.titleVisibility,
+            titlebarAppearsTransparent: window.titlebarAppearsTransparent,
+            fullSizeContent: window.styleMask.contains(.fullSizeContentView),
+            trafficLightsHidden: hidden
+        )
+        window.titleVisibility = .hidden
+        window.titlebarAppearsTransparent = true
+        window.styleMask.insert(.fullSizeContentView)
+        for type in buttons {
+            window.standardWindowButton(type)?.isHidden = true
+        }
+        // Keep normal window level so Force Quit / Activity Monitor / Cmd+Tab stay reachable.
+        window.level = .normal
+        NSApp.presentationOptions = [.autoHideMenuBar, .autoHideDock]
+        window.setFrame(screen.frame, display: true, animate: false)
+    }
+
+    @MainActor
+    static func exitFillScreen(_ window: NSWindow) {
+        let key = ObjectIdentifier(window)
+        guard let saved = savedFillScreenState.removeValue(forKey: key) else {
+            if savedFillScreenState.isEmpty { NSApp.presentationOptions = [] }
+            return
+        }
+        if savedFillScreenState.isEmpty {
+            NSApp.presentationOptions = []
+        }
+        window.titleVisibility = saved.titleVisibility
+        window.titlebarAppearsTransparent = saved.titlebarAppearsTransparent
+        if saved.fullSizeContent == false {
+            window.styleMask.remove(.fullSizeContentView)
+        }
+        for (type, wasHidden) in saved.trafficLightsHidden {
+            window.standardWindowButton(type)?.isHidden = wasHidden
+        }
+        window.setFrame(saved.frame, display: true, animate: false)
+    }
+
+    @MainActor
+    static func clearPresentationOptionsIfNeeded() {
+        savedFillScreenState.removeAll()
+        NSApp.presentationOptions = []
     }
 
     @MainActor

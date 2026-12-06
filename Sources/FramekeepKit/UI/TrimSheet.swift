@@ -413,6 +413,20 @@ private struct TrimScrubControls: View {
             }
 
             HStack(spacing: 8) {
+                Text("大幅跳轉")
+                    .font(FKFont.body(11))
+                    .foregroundStyle(FKColor.paperFaint)
+                    .frame(minWidth: 88, alignment: .leading)
+                HStack(spacing: 4) {
+                    nudgeButton("−30s", -30)
+                    nudgeButton("−10s", -10)
+                    nudgeButton("+10s", 10)
+                    nudgeButton("+30s", 30)
+                }
+                Spacer(minLength: 0)
+            }
+
+            HStack(spacing: 8) {
                 Text("套用到白色軸")
                     .font(FKFont.body(11))
                     .foregroundStyle(FKColor.paperFaint)
@@ -441,7 +455,9 @@ private struct TrimScrubControls: View {
                 )
         }
         .buttonStyle(.plain)
-        .help(delta < 0 ? "往前 \(abs(delta)) 秒" : "往後 \(delta) 秒")
+        .help(delta < 0
+              ? "往前 \(String(format: "%g", abs(delta))) 秒"
+              : "往後 \(String(format: "%g", delta)) 秒")
     }
 }
 

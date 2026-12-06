@@ -119,32 +119,55 @@ public actor ThumbnailService {
         defer { isRunning = false }
 
         try? FileManager.default.createDirectory(at: cacheDirectory, withIntermediateDirectories: true)
-        let pending = await index.pendingThumbs(
-            limit: limit,
-            variants: variants,
-            videosOnly: videosOnly,
-            priorityAssetIDs: priorityAssetIDs
-        )
-        guard pending.isEmpty == false else { return 0 }
 
+        // Posters from a source that is offline right now stay pending instead of failing, so they
+        // are generated once it is back. Those sources are skipped for the rest of this pass, so
+        // they can't fill the whole batch and starve reachable sources. Offline sources are never
+        // read here: that would dial the NAS on every pass.
+        var unreachable = Set<UUID>()
         var jobs: [ThumbWork] = []
         var updated = 0
-        for thumb in pending {
-            guard let asset = await index.asset(id: thumb.assetId) else {
-                updated += await mark(thumb, status: .failed, filePath: nil)
-                continue
+        for _ in 0..<4 {
+            let pending = await index.pendingThumbs(
+                limit: limit,
+                variants: variants,
+                videosOnly: videosOnly,
+                priorityAssetIDs: priorityAssetIDs,
+                excludingSourceIDs: unreachable
+            )
+            // Items already queued this pass are still pending until rendered, so skip them.
+            let fresh = pending.filter { thumb in
+                jobs.contains { $0.record.assetId == thumb.assetId && $0.record.variant == thumb.variant } == false
             }
-            guard let source = await sourceProvider(asset.sourceId) else {
-                updated += await mark(thumb, status: .failed, filePath: nil)
-                continue
+            guard fresh.isEmpty == false else { break }
+
+            var skippedOfflineSource = false
+            for thumb in fresh {
+                guard let asset = await index.asset(id: thumb.assetId) else {
+                    updated += await mark(thumb, status: .failed, filePath: nil)
+                    continue
+                }
+                guard let source = await sourceProvider(asset.sourceId) else {
+                    updated += await mark(thumb, status: .failed, filePath: nil)
+                    continue
+                }
+                let localURL = await source.localFileURL(at: asset.relativePath)
+                var inline: Data?
+                if localURL == nil {
+                    let state = await source.connectionState
+                    guard state == .online || state == .degraded else {
+                        unreachable.insert(asset.sourceId)
+                        skippedOfflineSource = true
+                        continue
+                    }
+                    inline = try? await source.readData(at: asset.relativePath, maxBytes: 1_500_000)
+                }
+                jobs.append(ThumbWork(record: thumb, asset: asset, localURL: localURL, inlineData: inline))
             }
-            let localURL = await source.localFileURL(at: asset.relativePath)
-            var inline: Data?
-            if localURL == nil {
-                inline = try? await source.readData(at: asset.relativePath, maxBytes: 1_500_000)
-            }
-            jobs.append(ThumbWork(record: thumb, asset: asset, localURL: localURL, inlineData: inline))
+            // Come back for another pass only when an offline source took slots from this batch.
+            guard skippedOfflineSource, jobs.count < limit else { break }
         }
+        guard jobs.isEmpty == false || updated > 0 else { return 0 }
 
         let rendered = await Self.render(jobs, videosOnly: videosOnly, generator: generator)
         for (job, data) in zip(jobs, rendered) {

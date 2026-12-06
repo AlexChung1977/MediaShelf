@@ -109,6 +109,7 @@ final class AppModel: ObservableObject {
             object: nil,
             queue: .main
         ) { [library = self.library] _ in
+            HangRecorder.shared.noteNow("app will terminate")
             let done = DispatchSemaphore(value: 0)
             Task {
                 await library.flushIndex()
@@ -290,6 +291,7 @@ final class AppModel: ObservableObject {
         selectedAsset = asset
         playerOccupiesWindow = true
         #if os(macOS)
+        HangRecorder.shared.note("player open \(asset.kind) \(asset.displayName)")
         isClosingViewer = false
         PlayerWindowBridge.open()
         if standalonePlayerSession || FinderOpenBridge.preferPlayerOnly {
@@ -304,6 +306,7 @@ final class AppModel: ObservableObject {
         selectedAsset = asset
         playerOccupiesWindow = true
         #if os(macOS)
+        HangRecorder.shared.note("player replace \(asset.kind) \(asset.displayName)")
         isClosingViewer = false
         #endif
     }
@@ -872,24 +875,26 @@ final class AppModel: ObservableObject {
         let roots = sources.compactMap { Self.volumeRoot(for: $0) }
         if roots.isEmpty == false {
             statusMessage = "正在掛載 NAS…"
-            let results = await NASVolumeMount.shared.ensureMounted(roots: roots)
+            let results = await NASVolumeMount.shared.ensureMounted(roots: roots, force: false)
             let missing = results.filter { $0.value == false }.map(\.key).sorted()
             if missing.isEmpty == false {
                 statusMessage = "尚未掛上：\(missing.joined(separator: ", "))。可在 Finder 連線伺服器，或等登入項目自動掛載。"
             }
         }
         #endif
+        // Mounting already ran above for every share; the library connect is throttled, so a NAS
+        // that is away costs at most one attempt per retry interval.
         for source in sources {
-            await prepareVolumeIfNeeded(source)
             try? await library.connect(sourceId: source.id)
         }
         await refresh()
     }
 
-    private func prepareVolumeIfNeeded(_ source: MediaSourceConfig) async {
+    /// `force` is only for the user's 連線 button; background callers respect the retry interval.
+    private func prepareVolumeIfNeeded(_ source: MediaSourceConfig, force: Bool = false) async {
         #if os(macOS)
         guard let mountPath = Self.volumeRoot(for: source) else { return }
-        let mounted = await NASVolumeMount.shared.ensureMounted(rootPath: mountPath)
+        let mounted = await NASVolumeMount.shared.ensureMounted(rootPath: mountPath, force: force)
         if mounted == false {
             let share = mountPath.split(separator: "/").dropFirst().first.map(String.init) ?? mountPath
             statusMessage = "還沒看到 \(share)。請確認 NAS / PN40 已開機，或用 Finder「前往 → 連線伺服器」掛載。"
@@ -928,10 +933,7 @@ final class AppModel: ObservableObject {
         defer { isBusy = false }
         do {
             if let source = snapshot.sources.first(where: { $0.id == id }) {
-                #if os(macOS)
-                await NASVolumeMount.shared.clearAttempts()
-                #endif
-                await prepareVolumeIfNeeded(source)
+                await prepareVolumeIfNeeded(source, force: true)
                 if source.kind == .localFolder {
                     let path = source.rootURI.hasPrefix("file:")
                         ? (URL(string: source.rootURI)?.path ?? source.rootURI)
@@ -943,7 +945,7 @@ final class AppModel: ObservableObject {
                     }
                 }
             }
-            try await library.connect(sourceId: id)
+            try await library.connect(sourceId: id, force: true)
             statusMessage = "已連線"
             await refresh()
         } catch {
@@ -957,7 +959,7 @@ final class AppModel: ObservableObject {
         defer { isBusy = false }
         do {
             statusMessage = "掃描中…"
-            let progress = try await library.scan(sourceId: id)
+            let progress = try await library.scan(sourceId: id, forceReconnect: true)
             await refresh()
             noteThumbnailsUpdated()
             if await library.hasPendingThumbnails() { statusMessage = "正在產生縮圖…" }
@@ -1064,6 +1066,7 @@ final class AppModel: ObservableObject {
         playback.stop()
         #if os(macOS)
         guard isClosingViewer == false else { return }
+        HangRecorder.shared.note("player close (standalone=\(standalonePlayerSession), quitIfStandalone=\(quitIfStandalone))")
         isClosingViewer = true
         leaveWindowFullScreenIfNeeded()
         let wasStandalone = standalonePlayerSession || FinderOpenBridge.preferPlayerOnly
@@ -1100,6 +1103,7 @@ final class AppModel: ObservableObject {
 
     func togglePlayerFullScreen() {
         #if os(macOS)
+        HangRecorder.shared.note("fullscreen toggle (player fullscreen=\(playerWindowFullScreen))")
         lastPlayerFullScreenToggle = Date()
         DispatchQueue.main.async {
             let window = Self.playerNSWindow() ?? NSApp.keyWindow
@@ -1108,10 +1112,14 @@ final class AppModel: ObservableObject {
                 self.madeWindowFullScreen = false
                 self.playerWindowFullScreen = false
                 window.toggleFullScreen(nil)
+            } else if PlayerWindowBridge.isFillScreen(window) {
+                self.madeWindowFullScreen = false
+                self.playerWindowFullScreen = false
+                PlayerWindowBridge.exitFillScreen(window)
             } else {
                 self.madeWindowFullScreen = true
                 self.playerWindowFullScreen = true
-                window.toggleFullScreen(nil)
+                PlayerWindowBridge.enterFillScreen(window)
             }
         }
         #else
@@ -1126,15 +1134,19 @@ final class AppModel: ObservableObject {
     func enterPlayerFullScreen() {
         guard let kind = selectedAsset?.kind, kind == .video || kind == .image else { return }
         #if os(macOS)
+        HangRecorder.shared.note("fullscreen enter")
         if selectedAsset != nil {
             PlayerWindowBridge.open()
         }
         DispatchQueue.main.async {
             let window = Self.playerNSWindow() ?? NSApp.keyWindow
-            guard let window, window.styleMask.contains(.fullScreen) == false else { return }
+            guard let window,
+                  window.styleMask.contains(.fullScreen) == false,
+                  PlayerWindowBridge.isFillScreen(window) == false
+            else { return }
             self.madeWindowFullScreen = true
             self.playerWindowFullScreen = true
-            window.toggleFullScreen(nil)
+            PlayerWindowBridge.enterFillScreen(window)
         }
         #else
         playerOccupiesWindow = true
@@ -1163,11 +1175,19 @@ final class AppModel: ObservableObject {
     private func leaveWindowFullScreenIfNeeded() {
         #if os(macOS)
         guard madeWindowFullScreen else { return }
+        HangRecorder.shared.note("fullscreen leave")
         madeWindowFullScreen = false
         DispatchQueue.main.async {
-            guard let window = Self.playerNSWindow() ?? NSApp.keyWindow,
-                  window.styleMask.contains(.fullScreen) else { return }
-            window.toggleFullScreen(nil)
+            if let window = Self.playerNSWindow() ?? NSApp.keyWindow {
+                if PlayerWindowBridge.isFillScreen(window) {
+                    PlayerWindowBridge.exitFillScreen(window)
+                }
+                if window.styleMask.contains(.fullScreen) {
+                    window.toggleFullScreen(nil)
+                }
+            } else {
+                PlayerWindowBridge.clearPresentationOptionsIfNeeded()
+            }
         }
         #endif
     }

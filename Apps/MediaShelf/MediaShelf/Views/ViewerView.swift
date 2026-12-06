@@ -463,8 +463,10 @@ struct ViewerView: View {
         for neighbor in upcoming {
             if Task.isCancelled { return }
             if neighbor.kind == .video {
+                // Only prefetch next video on local volumes; a second SMB stream competes with playback.
                 guard neighbor.id == upcoming.first?.id,
                       let file = await model.library.localFileURL(for: neighbor),
+                      (try? file.resourceValues(forKeys: [.volumeIsLocalKey]))?.volumeIsLocal == true,
                       PlayableVideo.needsPreparation(file) == false
                 else { continue }
                 guard Task.isCancelled == false else { return }

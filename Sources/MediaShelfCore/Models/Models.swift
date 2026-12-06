@@ -229,11 +229,14 @@ public enum MediaShelfError: Error, Sendable, LocalizedError {
     case authFailed
     case notFound(String)
     case database(String)
+    /// The source failed a recent connection attempt, so background work is not dialing it again yet.
+    case sourceOffline(String)
 
     public var errorDescription: String? {
         switch self {
         case .invalidURI(let value): return "Invalid URI: \(value)"
         case .notConnected: return "Source is not connected"
+        case .sourceOffline(let name): return "「\(name)」目前連不上，稍後會再試；要立即重試請按「連線」。"
         case .unsupported(let value): return value
         case .io(let value): return value
         case .authFailed: return "帳號或密碼不正確"

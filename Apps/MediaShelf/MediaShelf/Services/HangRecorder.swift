@@ -36,6 +36,8 @@ final class HangRecorder: @unchecked Sendable {
         guard alreadyStarted == false else { return }
 
         try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "?"
+        note("launch pid=\(ProcessInfo.processInfo.processIdentifier) version=\(version)")
 
         // The main run loop proves it is alive by updating this timestamp.
         let timer = Timer(timeInterval: 0.1, repeats: true) { [weak self] _ in
@@ -101,6 +103,14 @@ final class HangRecorder: @unchecked Sendable {
     func note(_ message: String) {
         let now = Date()
         logQueue.async { [self] in
+            log(message, at: now)
+        }
+    }
+
+    /// Like `note(_:)`, but waits until the line is on disk. Use it right before the app exits.
+    func noteNow(_ message: String) {
+        let now = Date()
+        logQueue.sync { [self] in
             log(message, at: now)
         }
     }

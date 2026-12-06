@@ -341,8 +341,10 @@ private enum LibraryTopBarZoom {
                     // A quick double-click on the full-screen button already toggled once; don't undo it.
                     guard Date().timeIntervalSince(model.lastPlayerFullScreenToggle) > 1.0 else { return }
                     model.togglePlayerFullScreen()
+                } else if PlayerWindowBridge.isFillScreen(window) {
+                    PlayerWindowBridge.exitFillScreen(window)
                 } else {
-                    window.toggleFullScreen(nil)
+                    PlayerWindowBridge.enterFillScreen(window)
                 }
             }
             // Swallow the second click so the video doesn't also toggle play/pause.

@@ -28,6 +28,12 @@ public actor LibraryService {
     private var thumbnailAgain = false
     private var thumbnailsPaused = false
     private var latestThumbnailPriority: Set<UUID> = []
+    /// Sources whose last connection attempt failed, mapped to when background code may dial them again.
+    private var reconnectAfter: [UUID: Date] = [:]
+    /// Connection attempts in flight, so concurrent callers share one dial instead of stacking more.
+    private var connecting: [UUID: Task<Void, Error>] = [:]
+    /// How long background work waits after a failed connection before trying that source again.
+    public static let offlineRetryInterval: TimeInterval = 600
 
     public init(supportDirectory: URL, credentials: CredentialStore = SharedCredentialStore()) {
         self.supportDirectory = supportDirectory
@@ -118,21 +124,52 @@ public actor LibraryService {
         try await index.save()
     }
 
-    public func connect(sourceId: UUID) async throws {
+    /// Connects a source. `force` is for explicit user actions (the 連線 button); background callers
+    /// leave it false and are held off for `offlineRetryInterval` after a failure.
+    public func connect(sourceId: UUID, force: Bool = false) async throws {
         guard let config = await index.source(id: sourceId) else {
             throw MediaShelfError.notFound(sourceId.uuidString)
         }
-        let source = try await activate(config: config)
-        try await source.connect()
+        _ = try await activate(config: config)
+        try await ensureConnected(sourceId: sourceId, force: force)
     }
 
-    public func scan(sourceId: UUID, recursive: Bool = true) async throws -> ScanProgress {
+    /// Single gate for every network dial. Concurrent callers join the attempt already in flight,
+    /// and after a failure background callers get `sourceOffline` without touching the network
+    /// until the retry interval passes. An explicit user action passes `force: true` to bypass it.
+    private func ensureConnected(sourceId: UUID, force: Bool = false) async throws {
         guard let source = liveSources[sourceId] else {
             throw MediaShelfError.notConnected
         }
-        let scanState = await source.connectionState
-        if scanState == .idle || scanState == .offline {
-            try await source.connect()
+        let state = await source.connectionState
+        if state == .online || state == .degraded { return }
+        if let attempt = connecting[sourceId] {
+            try await attempt.value
+            return
+        }
+        if force == false, let retryAt = reconnectAfter[sourceId], Date() < retryAt {
+            throw MediaShelfError.sourceOffline(source.config.name)
+        }
+        let attempt = Task { try await source.connect() }
+        connecting[sourceId] = attempt
+        do {
+            try await attempt.value
+            reconnectAfter[sourceId] = nil
+        } catch {
+            reconnectAfter[sourceId] = Date().addingTimeInterval(Self.offlineRetryInterval)
+            connecting[sourceId] = nil
+            throw error
+        }
+        connecting[sourceId] = nil
+    }
+
+    public func scan(sourceId: UUID, recursive: Bool = true, forceReconnect: Bool = false) async throws -> ScanProgress {
+        guard liveSources[sourceId] != nil else {
+            throw MediaShelfError.notConnected
+        }
+        try await ensureConnected(sourceId: sourceId, force: forceReconnect)
+        guard let source = liveSources[sourceId] else {
+            throw MediaShelfError.notConnected
         }
         var progress = try await indexer.scan(source: source, recursive: recursive)
         // Listing can lag on NAS — also drop index rows whose files are gone on disk.
@@ -169,7 +206,7 @@ public actor LibraryService {
     public func removeAssetFromLibrary(id: UUID) async throws {
         let thumbPaths = await index.removeAsset(id: id)
         await thumbnails.purgeFiles(assetId: id, recordedPaths: thumbPaths)
-        try await index.save()
+        await index.saveSoon()
     }
 
     /// Drops library items whose files no longer exist, and deletes their thumbnails.
@@ -220,12 +257,9 @@ public actor LibraryService {
     }
 
     public func listDirectory(sourceId: UUID, path: String) async throws -> [DirectoryEntry] {
+        try await ensureConnected(sourceId: sourceId)
         guard let source = liveSources[sourceId] else {
             throw MediaShelfError.notConnected
-        }
-        let listState = await source.connectionState
-        if listState != .online && listState != .degraded {
-            try await source.connect()
         }
         return try await source.listDirectory(at: path)
     }
@@ -414,7 +448,7 @@ public actor LibraryService {
             await thumbnails.purgeFiles(assetId: id, recordedPaths: thumbPaths)
             done += 1
         }
-        if done > 0 { try await index.save() }
+        if done > 0 { await index.saveSoon() }
         if done == 0 {
             throw lastError ?? MediaShelfError.unsupported("無法刪除檔案。")
         }
@@ -538,7 +572,7 @@ public actor LibraryService {
             done += 1
         }
         reporter.finish()
-        if done > 0 { try await index.save() }
+        if done > 0 { await index.saveSoon() }
         if done == 0 {
             throw lastError ?? MediaShelfError.unsupported("無法移動檔案。")
         }
@@ -730,12 +764,9 @@ public actor LibraryService {
     }
 
     public func contents(of asset: MediaAsset, maxBytes: Int? = nil) async throws -> Data {
+        try await ensureConnected(sourceId: asset.sourceId)
         guard let source = liveSources[asset.sourceId] else {
             throw MediaShelfError.notConnected
-        }
-        let state = await source.connectionState
-        if state != .online && state != .degraded {
-            try await source.connect()
         }
         return try await source.readData(at: asset.relativePath, maxBytes: maxBytes)
     }

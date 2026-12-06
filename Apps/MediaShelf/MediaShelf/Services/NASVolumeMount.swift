@@ -7,13 +7,15 @@ import Network
 /// Prefers share→host hints, then UserDefaults `smbMountHosts`, then Bonjour `_smb._tcp`.
 actor NASVolumeMount {
     static let shared = NASVolumeMount()
-    private var attempted: Set<String> = []
+    /// A share that failed to mount is left alone for this long unless the user explicitly asks.
+    static let retryInterval: TimeInterval = 600
+    private var failedAt: [String: Date] = [:]
+    private var mountsInFlight: Set<String> = []
 
-    func clearAttempts() {
-        attempted.removeAll()
-    }
-
-    func ensureMounted(rootPath: String) async -> Bool {
+    /// `force` is for explicit user actions (the 連線 button). Background callers respect the retry
+    /// interval, and only `force` may fall back to opening the share in Finder, which can pop up
+    /// an authentication dialog.
+    func ensureMounted(rootPath: String, force: Bool = false) async -> Bool {
         let path = Self.filePath(rootPath)
         if FileManager.default.fileExists(atPath: path) { return true }
         guard path.hasPrefix("/Volumes/") else { return false }
@@ -24,10 +26,16 @@ actor NASVolumeMount {
         if FileManager.default.fileExists(atPath: volume) {
             return FileManager.default.fileExists(atPath: path)
         }
-        if attempted.contains(volume) {
+        if force == false, let failed = failedAt[volume],
+           Date().timeIntervalSince(failed) < Self.retryInterval {
+            return false
+        }
+        // Actor reentrancy: don't let two callers mount the same share at once.
+        guard mountsInFlight.contains(volume) == false else {
             return FileManager.default.fileExists(atPath: path)
         }
-        attempted.insert(volume)
+        mountsInFlight.insert(volume)
+        defer { mountsInFlight.remove(volume) }
 
         var hosts = Self.hosts(forShare: share)
         let discovered = await Self.discoverSMBHosts()
@@ -37,7 +45,7 @@ actor NASVolumeMount {
 
         var mounted = false
         for host in hosts {
-            if await Self.mount(host: host, share: share) {
+            if await Self.mount(host: host, share: share, allowFinderFallback: force) {
                 if FileManager.default.fileExists(atPath: path) || FileManager.default.fileExists(atPath: volume) {
                     mounted = true
                     break
@@ -49,17 +57,17 @@ actor NASVolumeMount {
             }
         }
 
-        if mounted == false {
-            // Allow a later Connect / relaunch to try again.
-            attempted.remove(volume)
+        if mounted {
+            failedAt[volume] = nil
+        } else {
+            failedAt[volume] = Date()
         }
         return FileManager.default.fileExists(atPath: path)
             || (mounted && FileManager.default.fileExists(atPath: volume))
     }
 
     /// Mount every distinct `/Volumes/<share>` referenced by the given roots.
-    func ensureMounted(roots: [String]) async -> [String: Bool] {
-        clearAttempts()
+    func ensureMounted(roots: [String], force: Bool = false) async -> [String: Bool] {
         var uniqueShares: [String: String] = [:]
         for root in roots {
             let path = Self.filePath(root)
@@ -71,7 +79,7 @@ actor NASVolumeMount {
         }
         var results: [String: Bool] = [:]
         for (share, volume) in uniqueShares.sorted(by: { $0.key < $1.key }) {
-            results[share] = await ensureMounted(rootPath: volume)
+            results[share] = await ensureMounted(rootPath: volume, force: force)
         }
         return results
     }
@@ -168,7 +176,7 @@ actor NASVolumeMount {
         }
     }
 
-    private static func mount(host: String, share: String) async -> Bool {
+    private static func mount(host: String, share: String, allowFinderFallback: Bool) async -> Bool {
         let encodedShare = share.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? share
         let target = "smb://\(host)/\(encodedShare)"
         let volume = "/Volumes/\(share)"
@@ -192,7 +200,8 @@ actor NASVolumeMount {
         }
         if process.isRunning { process.terminate() }
         if FileManager.default.fileExists(atPath: volume) { return true }
-        guard let url = URL(string: target) else { return false }
+        // Finder may show a password prompt, so only an explicit user action gets this fallback.
+        guard allowFinderFallback, let url = URL(string: target) else { return false }
         _ = await MainActor.run { NSWorkspace.shared.open(url) }
         for _ in 0..<40 where FileManager.default.fileExists(atPath: volume) == false {
             try? await Task.sleep(for: .milliseconds(250))

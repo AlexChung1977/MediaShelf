@@ -20,6 +20,8 @@ final class PlaybackController {
     private var currentURL: URL?
     private var segments: [PlaybackSegment] = []
     var expectsMoreSegments = false
+    private var seekInFlight = false
+    private var pendingSeek: (seconds: Double, exact: Bool)?
 
     func prepareNext(url: URL, assetID: UUID) {
         guard preparedID != assetID else { return }
@@ -41,6 +43,8 @@ final class PlaybackController {
         currentURL = url
         segments = []
         expectsMoreSegments = false
+        seekInFlight = false
+        pendingSeek = nil
         let item: AVPlayerItem
         if preparedID == assetID, let preparedItem {
             item = preparedItem
@@ -112,10 +116,39 @@ final class PlaybackController {
         return index < segments.count - 1 || expectsMoreSegments
     }
 
-    func seekGlobal(to seconds: Double) {
+    /// Coalesces overlapping seeks so dragging the timeline on a 4K NAS video never piles up
+    /// dozens of in-flight GOP decodes. Scrubbing jumps to keyframes; final/step seeks use ±0.25s.
+    func seek(to seconds: Double, exact: Bool) {
+        let target = max(0, seconds)
+        if seekInFlight {
+            pendingSeek = (target, exact)
+            return
+        }
+        startSeek(to: target, exact: exact)
+    }
+
+    private func startSeek(to seconds: Double, exact: Bool) {
+        seekInFlight = true
+        pendingSeek = nil
+        let time = CMTime(seconds: seconds, preferredTimescale: 600)
+        let tolerance = exact
+            ? CMTime(seconds: 0.25, preferredTimescale: 600)
+            : CMTime.positiveInfinity
+        player.seek(to: time, toleranceBefore: tolerance, toleranceAfter: tolerance) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.seekInFlight = false
+                if let next = self.pendingSeek {
+                    self.startSeek(to: next.seconds, exact: next.exact)
+                }
+            }
+        }
+    }
+
+    func seekGlobal(to seconds: Double, exact: Bool = true) {
         let ready = segments.filter { $0.duration > 0 }
         guard let last = ready.last else {
-            player.seek(to: CMTime(seconds: max(0, seconds), preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero)
+            seek(to: seconds, exact: exact)
             return
         }
         let end = last.start + last.duration
@@ -131,7 +164,10 @@ final class PlaybackController {
             player.insert(item, after: nil)
         }
         let local = max(0, target - segments[index].start)
-        player.seek(to: CMTime(seconds: local, preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero)
+        let tolerance = exact
+            ? CMTime(seconds: 0.25, preferredTimescale: 600)
+            : CMTime.positiveInfinity
+        player.seek(to: CMTime(seconds: local, preferredTimescale: 600), toleranceBefore: tolerance, toleranceAfter: tolerance)
         if wasPlaying { player.play() }
     }
 
@@ -146,6 +182,8 @@ final class PlaybackController {
         currentURL = nil
         segments = []
         expectsMoreSegments = false
+        seekInFlight = false
+        pendingSeek = nil
         preparedID = nil
         preparedItem = nil
         player.pause()
@@ -181,6 +219,7 @@ struct VideoCanvas: View {
     @State private var isScrubbing = false
     @State private var filmstrip: [CGImage] = []
     @State private var playing = false
+    @State private var buffering = false
     @State private var rotation: Angle = .zero
     @State private var liveRotation: Angle = .zero
     @State private var videoSize: CGSize = .zero
@@ -193,7 +232,11 @@ struct VideoCanvas: View {
     var body: some View {
         GeometryReader { geo in
             ZStack {
-                PlayerLayerView(player: player, headroom: $headroom)
+                PlayerLayerView(
+                    player: player,
+                    wantsHDR: asset.hdrKind?.usesExtendedRange == true,
+                    headroom: $headroom
+                )
                     .frame(width: geo.size.width, height: geo.size.height)
                     .scaleEffect(gesture.scale * rotationFit(in: geo.size))
                     .rotationEffect(rotation + liveRotation)
@@ -224,6 +267,21 @@ struct VideoCanvas: View {
                             player.pause()
                         }
                     })
+                if buffering {
+                    HStack(spacing: 8) {
+                        ProgressView()
+                            .controlSize(.small)
+                            .tint(.white)
+                        Text("緩衝中…")
+                            .font(.callout.weight(.medium))
+                            .foregroundStyle(.white)
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 8)
+                    .background(Capsule().fill(.black.opacity(0.65)))
+                    .allowsHitTesting(false)
+                    .zIndex(2)
+                }
                 if chromeVisible {
                     controlPanel(playTick: $playTick)
                         .padding(.horizontal, 24)
@@ -273,10 +331,23 @@ struct VideoCanvas: View {
             if size != .zero { PlayerWindowBridge.fitToVideo(size) }
         }
         #endif
+        #if os(macOS)
+        .onReceive(NotificationCenter.default.publisher(for: .AVPlayerItemPlaybackStalled)) { note in
+            guard let item = note.object as? AVPlayerItem, item === player.currentItem else { return }
+            HangRecorder.shared.note("player stalled \(asset.displayName)")
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .AVPlayerItemFailedToPlayToEndTime)) { note in
+            guard let item = note.object as? AVPlayerItem, item === player.currentItem else { return }
+            let detail = (note.userInfo?[AVPlayerItemFailedToPlayToEndTimeErrorKey] as? Error)?.localizedDescription ?? "unknown"
+            HangRecorder.shared.note("player failed \(asset.displayName): \(detail)")
+        }
+        #endif
         .onDisappear { model.playback.pauseIfOwner(playbackToken) }
         .task(id: url) {
             filmstrip = []
             guard segmentDirectory == nil else { return }
+            // Avoid concurrent SMB reads from AVAssetImageGenerator while AVPlayer streams from NAS.
+            guard Self.isLocalVolume(url) else { return }
             // Startup reads compete with the poster frames on a slow NAS link.
             try? await Task.sleep(for: .seconds(4))
             guard Task.isCancelled == false else { return }
@@ -313,6 +384,7 @@ struct VideoCanvas: View {
                     if duration.isFinite, duration > 0 { durationSeconds = duration }
                 }
                 playing = player.timeControlStatus != .paused
+                buffering = player.timeControlStatus == .waitingToPlayAtSpecifiedRate
                 let size = player.currentItem?.presentationSize ?? .zero
                 if size.width > 0, size.height > 0, size != videoSize { videoSize = size }
             }
@@ -349,10 +421,7 @@ struct VideoCanvas: View {
         .padding(.vertical, 18)
         .background {
             RoundedRectangle(cornerRadius: 26, style: .continuous)
-                .fill(.ultraThinMaterial)
-                .opacity(0.3)
-            RoundedRectangle(cornerRadius: 26, style: .continuous)
-                .fill(.black.opacity(0.1))
+                .fill(.black.opacity(0.55))
         }
         .overlay {
             RoundedRectangle(cornerRadius: 26, style: .continuous)
@@ -370,7 +439,7 @@ struct VideoCanvas: View {
             TouchSlider(
                 value: Binding(
                     get: { currentSeconds },
-                    set: { seek(to: $0) }
+                    set: { seek(to: $0, exact: isScrubbing == false) }
                 ),
                 range: 0...max(durationSeconds, 0.1),
                 tint: .white,
@@ -378,6 +447,9 @@ struct VideoCanvas: View {
                 valueText: timeLabel,
                 onEditingChanged: { editing in
                     isScrubbing = editing
+                    if editing == false {
+                        seek(to: currentSeconds, exact: true)
+                    }
                     onRevealChrome()
                 }
             )
@@ -579,15 +651,14 @@ struct VideoCanvas: View {
 
     private func seek(by seconds: Double) {
         let target = max(0, currentSeconds + seconds)
-        seek(to: target)
+        seek(to: target, exact: true)
     }
 
-    private func seek(to seconds: Double) {
+    private func seek(to seconds: Double, exact: Bool = true) {
         if segmentDirectory != nil {
-            model.playback.seekGlobal(to: seconds)
+            model.playback.seekGlobal(to: seconds, exact: exact)
         } else {
-            let time = CMTime(seconds: seconds, preferredTimescale: 600)
-            player.seek(to: time, toleranceBefore: .zero, toleranceAfter: .zero)
+            model.playback.seek(to: seconds, exact: exact)
         }
         currentSeconds = seconds
     }
@@ -754,6 +825,12 @@ struct VideoCanvas: View {
         }
         return SpatialTapGesture(count: count, coordinateSpace: .local)
     }
+
+    private static func isLocalVolume(_ url: URL) -> Bool {
+        guard url.isFileURL else { return false }
+        let values = try? url.resourceValues(forKeys: [.volumeIsLocalKey])
+        return values?.volumeIsLocal == true
+    }
 }
 
 private enum VideoFilmstrip {
@@ -802,17 +879,15 @@ struct PressFeedback: ViewModifier {
 @ViewBuilder
 func chromeButton(_ title: String, systemImage: String, action: @escaping () -> Void) -> some View {
     let label = Image(systemName: systemImage)
+        .foregroundStyle(.white)
         .frame(minWidth: 36, minHeight: 36)
-        .contentShape(Rectangle())
-    if #available(iOS 26, macOS 26, *) {
-        Button(action: action) { label }
-            .buttonStyle(.glass)
-            .accessibilityLabel(title)
-    } else {
-        Button(action: action) { label }
-            .buttonStyle(.borderless)
-            .accessibilityLabel(title)
-    }
+        .background(Circle().fill(.black.opacity(0.45)))
+        .overlay(Circle().strokeBorder(.white.opacity(0.14), lineWidth: 1))
+        .contentShape(Circle())
+    // Avoid .glass / live backdrop blur over AVPlayerLayer, which can stall WindowServer in fullscreen.
+    Button(action: action) { label }
+        .buttonStyle(.plain)
+        .accessibilityLabel(title)
 }
 
 /// Speeds up only after the hold completes, so a quick tap never touches the rate.
@@ -858,23 +933,33 @@ private struct HoldForDoubleSpeed: ViewModifier {
 #if os(macOS)
 private struct PlayerLayerView: NSViewRepresentable {
     var player: AVPlayer
+    var wantsHDR: Bool
     @Binding var headroom: CGFloat
 
     func makeNSView(context: Context) -> PlayerNSView {
         let view = PlayerNSView()
         view.player = player
+        view.wantsHDR = wantsHDR
         view.onHeadroom = { value in
             if abs(headroom - value) > 0.01 { headroom = value }
+        }
+        if wantsHDR {
+            view.reportHeadroom()
         }
         return view
     }
 
     func updateNSView(_ view: PlayerNSView, context: Context) {
         view.player = player
+        view.wantsHDR = wantsHDR
         view.onHeadroom = { value in
             if abs(headroom - value) > 0.01 { headroom = value }
         }
-        view.reportHeadroom()
+        if wantsHDR {
+            view.reportHeadroom()
+        } else if headroom != 1 {
+            headroom = 1
+        }
     }
 }
 
@@ -883,15 +968,23 @@ private final class PlayerNSView: NSView {
     var onHeadroom: ((CGFloat) -> Void)?
     var player: AVPlayer? {
         get { playerLayer.player }
-        set { playerLayer.player = newValue }
+        set {
+            guard playerLayer.player !== newValue else { return }
+            playerLayer.player = newValue
+        }
+    }
+    var wantsHDR: Bool = false {
+        didSet {
+            guard oldValue != wantsHDR else { return }
+            applyEDR()
+        }
     }
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
         wantsLayer = true
         layer?.backgroundColor = NSColor.black.cgColor
-        layer?.wantsExtendedDynamicRangeContent = true
-        playerLayer.wantsExtendedDynamicRangeContent = true
+        applyEDR()
         playerLayer.videoGravity = .resizeAspect
         layer?.addSublayer(playerLayer)
     }
@@ -903,35 +996,53 @@ private final class PlayerNSView: NSView {
         playerLayer.frame = bounds
     }
 
+    private func applyEDR() {
+        layer?.wantsExtendedDynamicRangeContent = wantsHDR
+        playerLayer.wantsExtendedDynamicRangeContent = wantsHDR
+    }
+
     func reportHeadroom() {
+        guard wantsHDR else {
+            onHeadroom?(1)
+            return
+        }
         let screen = window?.screen ?? NSScreen.main
         onHeadroom?(screen?.maximumExtendedDynamicRangeColorComponentValue ?? 1)
     }
 
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
-        layer?.wantsExtendedDynamicRangeContent = true
-        playerLayer.wantsExtendedDynamicRangeContent = true
-        reportHeadroom()
+        applyEDR()
+        if wantsHDR {
+            reportHeadroom()
+        }
     }
 }
 #else
 private struct PlayerLayerView: UIViewRepresentable {
     var player: AVPlayer
+    var wantsHDR: Bool
     @Binding var headroom: CGFloat
 
     func makeUIView(context: Context) -> PlayerUIView {
         let view = PlayerUIView()
         view.player = player
+        view.wantsHDR = wantsHDR
         view.onHeadroom = { value in
             if abs(headroom - value) > 0.01 { headroom = value }
         }
+        if wantsHDR { view.reportHeadroom() }
         return view
     }
 
     func updateUIView(_ view: PlayerUIView, context: Context) {
         view.player = player
-        view.reportHeadroom()
+        view.wantsHDR = wantsHDR
+        if wantsHDR {
+            view.reportHeadroom()
+        } else if headroom != 1 {
+            headroom = 1
+        }
     }
 }
 
@@ -940,14 +1051,24 @@ private final class PlayerUIView: UIView {
     var onHeadroom: ((CGFloat) -> Void)?
     var player: AVPlayer? {
         get { playerLayer.player }
-        set { playerLayer.player = newValue }
+        set {
+            guard playerLayer.player !== newValue else { return }
+            playerLayer.player = newValue
+        }
+    }
+    var wantsHDR: Bool = false {
+        didSet {
+            guard oldValue != wantsHDR else { return }
+            layer.wantsExtendedDynamicRangeContent = wantsHDR
+            playerLayer.wantsExtendedDynamicRangeContent = wantsHDR
+        }
     }
 
     override init(frame: CGRect) {
         super.init(frame: frame)
         layer.backgroundColor = UIColor.black.cgColor
-        layer.wantsExtendedDynamicRangeContent = true
-        playerLayer.wantsExtendedDynamicRangeContent = true
+        layer.wantsExtendedDynamicRangeContent = false
+        playerLayer.wantsExtendedDynamicRangeContent = false
         playerLayer.videoGravity = .resizeAspect
         layer.addSublayer(playerLayer)
     }
@@ -960,6 +1081,10 @@ private final class PlayerUIView: UIView {
     }
 
     func reportHeadroom() {
+        guard wantsHDR else {
+            onHeadroom?(1)
+            return
+        }
         let screen = window?.screen
         let value = screen?.currentEDRHeadroom ?? screen?.potentialEDRHeadroom ?? 1
         let eligible = AVPlayer.eligibleForHDRPlayback ? value : 1

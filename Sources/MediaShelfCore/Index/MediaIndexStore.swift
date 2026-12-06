@@ -83,6 +83,17 @@ public actor MediaIndexStore {
     }
 
     /// Writes any deferred changes now. Call before the app quits.
+    /// Saves once the changes stop for `delay`, so a burst of user actions (moving or trashing
+    /// many items) becomes one write of the whole index instead of one per item.
+    public func saveSoon(after delay: Duration = .milliseconds(500)) {
+        deferredSave?.cancel()
+        deferredSave = Task {
+            do { try await Task.sleep(for: delay) } catch { return }
+            self.deferredSave = nil
+            try? self.save()
+        }
+    }
+
     public func flush() throws {
         deferredSave?.cancel()
         deferredSave = nil
@@ -365,7 +376,8 @@ public actor MediaIndexStore {
         limit: Int = 50,
         variants: Set<ThumbVariant>? = nil,
         videosOnly: Bool? = nil,
-        priorityAssetIDs: Set<UUID> = []
+        priorityAssetIDs: Set<UUID> = [],
+        excludingSourceIDs: Set<UUID> = []
     ) -> [ThumbRecord] {
         Array(
             thumbs.values
@@ -375,6 +387,11 @@ public actor MediaIndexStore {
                     if let videosOnly {
                         let isVideo = assets[record.assetId]?.kind == .video
                         if isVideo != videosOnly { return false }
+                    }
+                    if excludingSourceIDs.isEmpty == false,
+                       let sourceId = assets[record.assetId]?.sourceId,
+                       excludingSourceIDs.contains(sourceId) {
+                        return false
                     }
                     return true
                 }

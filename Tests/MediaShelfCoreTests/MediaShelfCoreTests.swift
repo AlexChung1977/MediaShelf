@@ -73,6 +73,21 @@ final class MediaShelfCoreTests: XCTestCase {
         XCTAssertTrue(FileManager.default.fileExists(atPath: file.path), "flush should write the index now")
     }
 
+    func testSaveSoonWaitsForQuietThenWritesOnce() async throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("mediashelf-savesoon-\(UUID().uuidString)", isDirectory: true)
+        let file = dir.appendingPathComponent("index.json")
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let store = MediaIndexStore(fileURL: file)
+        await store.saveSoon(after: .seconds(60))
+        await store.saveSoon(after: .seconds(60))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: file.path), "burst of changes should not write yet")
+
+        try await store.flush()
+        XCTAssertTrue(FileManager.default.fileExists(atPath: file.path), "flush should write the coalesced index")
+    }
+
     func testLoadDropsNonGridThumbRecords() async throws {
         let dir = FileManager.default.temporaryDirectory
             .appendingPathComponent("mediashelf-thumbs-\(UUID().uuidString)", isDirectory: true)
