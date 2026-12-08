@@ -31,11 +31,50 @@ private struct TrimOutputEditor: View {
                 }
                 .disabled(trimmedValue.isEmpty)
             }
+            if settings.folderFavorites.isEmpty == false {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("最愛路徑")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    ForEach(settings.folderFavorites) { favorite in
+                        HStack {
+                            Button(favorite.name) {
+                                settings.trimOutputDirectory = favorite.path
+                            }
+                            .buttonStyle(.plain)
+                            .help(favorite.path)
+                            Spacer()
+                            Button("移除", role: .destructive) {
+                                settings.removeFolderFavorite(favorite.id)
+                            }
+                            .buttonStyle(.borderless)
+                        }
+                    }
+                }
+            }
+            Button("加入最愛…") {
+                addFavorite()
+            }
+            .disabled(settings.folderFavorites.count >= AppSettings.folderFavoriteLimit)
         } header: {
             Text("剪接輸出")
         } footer: {
-            Text("剪完的檔案會存到這個資料夾。留空時存到原始影片所在的資料夾。")
+            Text("剪完的檔案會存到這個資料夾。留空時存到原始影片所在的資料夾。最愛路徑與移動檔案共用。")
         }
+    }
+
+    private func addFavorite() {
+        let panel = NSOpenPanel()
+        panel.title = "加入最愛路徑"
+        panel.prompt = "加入"
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.canCreateDirectories = true
+        if trimmedValue.isEmpty == false {
+            panel.directoryURL = URL(fileURLWithPath: trimmedValue, isDirectory: true)
+        }
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        _ = settings.addFolderFavorite(url)
     }
 
     private var trimmedValue: String {

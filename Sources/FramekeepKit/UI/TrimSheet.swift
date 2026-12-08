@@ -12,179 +12,373 @@ struct TrimSheet: View {
         _session = StateObject(wrappedValue: TrimSession(item: item))
     }
 
-    var body: some View {
-        ScrollView(.vertical) {
-        VStack(alignment: .leading, spacing: 14) {
-            HStack(alignment: .firstTextBaseline) {
-                Text("剪接")
-                    .font(FKFont.display(18, weight: .semibold))
-                    .foregroundStyle(FKColor.paper)
-                Spacer()
-                GhostButton(title: "選擇影片") { app.chooseTrimVideo() }
-            }
-            Text(session.item.title)
-                .font(FKFont.body(12))
-                .foregroundStyle(FKColor.paperMuted)
-                .lineLimit(1)
-            Text("可以把別的影片拖進這個視窗。")
-                .font(FKFont.body(11))
-                .foregroundStyle(FKColor.paperFaint)
+    @State private var favoriteNotice: String?
 
-            ZStack {
-                Color.black
-                if session.showsPlayer {
-                    PlayerHost(player: session.player)
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                        .scaleEffect(session.previewScale)
-                } else if let image = session.scrubImage {
-                    Image(nsImage: image)
-                        .resizable()
-                        .scaledToFit()
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                        .scaleEffect(session.previewScale)
-                        .id(session.scrubRevision)
-                }
-                if !session.isPlayingPreview {
-                    VStack {
-                        HStack {
-                            Text(previewCaption)
-                                .font(FKFont.body(11, weight: .medium))
-                                .foregroundStyle(FKColor.paper)
-                                .padding(.horizontal, 8)
-                                .padding(.vertical, 4)
-                                .background(Color.black.opacity(0.55))
-                                .clipShape(RoundedRectangle(cornerRadius: 4, style: .continuous))
-                            Spacer()
-                        }
+    var body: some View {
+        VStack(spacing: 0) {
+            header
+            previewPane
+            timelinePane
+            markPane
+            Divider().overlay(FKColor.line)
+            secondaryPane
+            footer
+        }
+        .background(FKColor.graphite)
+        .preferredColorScheme(.dark)
+        .frame(minWidth: 760, minHeight: 720)
+        .task {
+            session.observePlayback()
+            await session.loadDuration(using: library)
+            await session.loadPlaybackMode()
+            session.scheduleScrub(at: session.start, label: "起點", ffmpegPath: app.settings.ffmpegPath)
+            await session.loadFilmstrip(ffmpegPath: app.settings.ffmpegPath)
+        }
+        .onDisappear { session.stop() }
+    }
+
+    private var header: some View {
+        HStack(alignment: .center, spacing: 12) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text("剪接")
+                    .font(FKFont.display(20, weight: .semibold))
+                    .foregroundStyle(FKColor.paper)
+                Text(session.item.title)
+                    .font(FKFont.body(12))
+                    .foregroundStyle(FKColor.paperMuted)
+                    .lineLimit(1)
+            }
+            Spacer(minLength: 8)
+            GhostButton(title: "選擇影片") { app.chooseTrimVideo() }
+                .disabled(session.exporting)
+        }
+        .padding(.horizontal, 20)
+        .padding(.top, 16)
+        .padding(.bottom, 12)
+    }
+
+    private var previewPane: some View {
+        ZStack {
+            Color.black
+            if session.showsPlayer {
+                PlayerHost(player: session.player)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .scaleEffect(session.previewScale)
+            } else if let image = session.scrubImage {
+                Image(nsImage: image)
+                    .resizable()
+                    .scaledToFit()
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .scaleEffect(session.previewScale)
+                    .id(session.scrubRevision)
+            }
+            if session.isPlayingPreview == false {
+                VStack {
+                    HStack {
+                        Text(previewCaption)
+                            .font(FKFont.body(11, weight: .medium))
+                            .foregroundStyle(FKColor.paper)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 4)
+                            .background(Color.black.opacity(0.55))
+                            .clipShape(RoundedRectangle(cornerRadius: 4, style: .continuous))
                         Spacer()
                     }
-                    .padding(8)
-                    .allowsHitTesting(false)
-                }
-            }
-            .frame(maxWidth: .infinity)
-            .frame(height: 320)
-            .background(Color.black)
-            .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
-            .contentShape(Rectangle())
-            .gesture(
-                MagnificationGesture()
-                    .onChanged { value in
-                        session.previewScale = min(3, max(0.5, value))
-                    }
-                    .onEnded { _ in
-                        withAnimation(.easeOut(duration: 0.18)) {
-                            if session.previewScale < 1.05 || session.previewScale > 2.8 {
-                                session.previewScale = 1
-                            }
-                        }
-                    }
-            )
-            .onTapGesture(count: 2) {
-                withAnimation(.easeOut(duration: 0.18)) {
-                    session.previewScale = 1
-                }
-            }
-
-            VStack(alignment: .leading, spacing: 8) {
-                HStack {
-                    Text("目前片段 起點 \(Self.clock(session.start))")
                     Spacer()
-                    Text("終點 \(Self.clock(session.end))")
                 }
-                .font(FKFont.body(12))
-                .foregroundStyle(FKColor.paperMuted)
-
-                Text("共 \(session.segments.count) 段 · 合成後約 \(Self.clock(session.totalLength))")
-                    .font(FKFont.body(12))
-                    .foregroundStyle(FKColor.amber)
-
-                TrimFilmstrip(
-                    frames: session.filmstrip,
-                    playhead: session.playhead,
-                    isLoading: session.filmstripLoading,
-                    title: "時間軸（\(session.filmstrip.count) 格）· 點格即可跳轉"
-                ) { seconds in
-                    session.preview(at: seconds, ffmpegPath: app.settings.ffmpegPath)
-                }
-
-                TrimScrubControls(
-                    playhead: session.playhead,
-                    nearestMark: session.nearestFilmstripMark(),
-                    onNudge: { delta in
-                        session.nudge(by: delta, ffmpegPath: app.settings.ffmpegPath)
-                    },
-                    onJumpNearest: {
-                        session.jumpToNearestFilmstrip(ffmpegPath: app.settings.ffmpegPath)
-                    },
-                    onApplyStart: {
-                        session.setStartToPlayhead(ffmpegPath: app.settings.ffmpegPath)
-                    },
-                    onApplyEnd: {
-                        session.setEndToPlayhead(ffmpegPath: app.settings.ffmpegPath)
-                    }
-                )
-
-                TrimRangeBar(
-                    duration: sliderMax,
-                    segments: session.segments.map { ($0.start, $0.end) },
-                    selectedIndex: session.selectedIndex,
-                    playhead: session.playhead,
-                    onSelect: { session.selectSegment($0) },
-                    onStart: { session.setStart($0, ffmpegPath: app.settings.ffmpegPath) },
-                    onEnd: { session.setEnd($0, ffmpegPath: app.settings.ffmpegPath) },
-                    onSeek: { session.preview(at: $0, ffmpegPath: app.settings.ffmpegPath) }
-                )
+                .padding(10)
+                .allowsHitTesting(false)
             }
-
-            segmentList
-
-            HStack {
-                GhostButton(title: "播放目前段") {
-                    session.playSelection(ffmpegPath: app.settings.ffmpegPath)
+        }
+        .frame(maxWidth: .infinity)
+        .frame(minHeight: 280)
+        .frame(maxHeight: .infinity)
+        .background(Color.black)
+        .contentShape(Rectangle())
+        .gesture(
+            MagnificationGesture()
+                .onChanged { value in
+                    session.previewScale = min(3, max(0.5, value))
                 }
-                if session.segments.count > 1 {
-                    GhostButton(title: "依序預覽") {
-                        session.playAllSelections(ffmpegPath: app.settings.ffmpegPath)
-                    }
-                }
-                Spacer()
-            }
-
-            TextField("輸出名稱", text: $session.outputTitle)
-                .textFieldStyle(.roundedBorder)
-
-            VStack(alignment: .leading, spacing: 6) {
-                Text("輸出位置")
-                    .font(FKFont.body(12, weight: .medium))
-                    .foregroundStyle(FKColor.paperMuted)
-                HStack {
-                    TextField(defaultOutputDirectory.path, text: $settings.trimOutputDirectory)
-                        .textFieldStyle(.roundedBorder)
-                    AmberButton(title: "選擇…", prominent: false, action: chooseOutputFolder)
-                    if !settings.trimOutputDirectory.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                        GhostButton(title: "來源資料夾") {
-                            settings.trimOutputDirectory = ""
+                .onEnded { _ in
+                    withAnimation(.easeOut(duration: 0.18)) {
+                        if session.previewScale < 1.05 || session.previewScale > 2.8 {
+                            session.previewScale = 1
                         }
                     }
                 }
-                Text(outputLocationCaption)
+        )
+        .onTapGesture(count: 2) {
+            withAnimation(.easeOut(duration: 0.18)) {
+                session.previewScale = 1
+            }
+        }
+        .padding(.horizontal, 20)
+    }
+
+    private var timelinePane: some View {
+        VStack(spacing: 8) {
+            TrimFilmstrip(
+                frames: session.filmstrip,
+                playhead: session.playhead,
+                isLoading: session.filmstripLoading
+            ) { seconds in
+                session.preview(at: seconds, ffmpegPath: app.settings.ffmpegPath)
+            }
+
+            TrimProgressBar(
+                playhead: session.playhead,
+                duration: sliderMax,
+                selection: (session.start, session.end),
+                onSeek: { session.preview(at: $0, ffmpegPath: app.settings.ffmpegPath) }
+            )
+
+            TrimTransportBar(
+                isPlaying: session.isPlayingPreview,
+                onNudge: { delta in
+                    session.nudge(by: delta, ffmpegPath: app.settings.ffmpegPath)
+                },
+                onPlay: {
+                    if session.isPlayingPreview {
+                        session.stopPreviewPlayback()
+                    } else {
+                        session.playSelection(ffmpegPath: app.settings.ffmpegPath)
+                    }
+                }
+            )
+        }
+        .padding(.horizontal, 20)
+        .padding(.top, 12)
+    }
+
+    /// Primary action: park the playhead, then mark that moment as In or Out.
+    private var markPane: some View {
+        VStack(spacing: 10) {
+            HStack(spacing: 12) {
+                AmberButton(title: "設為起點", prominent: true) {
+                    session.setStartToPlayhead(ffmpegPath: app.settings.ffmpegPath)
+                }
+                .disabled(session.exporting)
+
+                Text(Self.clock(session.playhead))
+                    .font(FKFont.display(28, weight: .semibold))
+                    .foregroundStyle(FKColor.paper)
+                    .monospacedDigit()
+                    .frame(minWidth: 120)
+
+                AmberButton(title: "設為終點", prominent: true) {
+                    session.setEndToPlayhead(ffmpegPath: app.settings.ffmpegPath)
+                }
+                .disabled(session.exporting)
+            }
+
+            HStack(spacing: 16) {
+                markChip(title: "起點", seconds: session.start) {
+                    session.preview(at: session.start, ffmpegPath: app.settings.ffmpegPath)
+                }
+                Text("→")
+                    .foregroundStyle(FKColor.paperFaint)
+                markChip(title: "終點", seconds: session.end) {
+                    session.preview(at: session.end, ffmpegPath: app.settings.ffmpegPath)
+                }
+                Text("長度 \(Self.clock(session.end - session.start))")
+                    .font(FKFont.body(12, weight: .medium))
+                    .foregroundStyle(FKColor.amber)
+                    .monospacedDigit()
+                Spacer(minLength: 0)
+                if session.segments.count > 1 {
+                    Text("共 \(session.segments.count) 段 · \(Self.clock(session.totalLength))")
+                        .font(FKFont.body(11))
+                        .foregroundStyle(FKColor.paperMuted)
+                }
+            }
+        }
+        .padding(.horizontal, 20)
+        .padding(.vertical, 14)
+    }
+
+    private func markChip(title: String, seconds: Double, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack(spacing: 6) {
+                Text(title)
                     .font(FKFont.body(11))
                     .foregroundStyle(FKColor.paperFaint)
-                    .lineLimit(2)
-                    .truncationMode(.middle)
+                Text(Self.clock(seconds))
+                    .font(FKFont.body(13, weight: .semibold))
+                    .foregroundStyle(FKColor.paper)
+                    .monospacedDigit()
             }
+            .padding(.horizontal, 10)
+            .frame(minHeight: FKTouch.minTarget)
+            .background(FKColor.graphitePanel)
+            .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .stroke(FKColor.line, lineWidth: 1)
+            )
+        }
+        .buttonStyle(.plain)
+        .help("跳到\(title)")
+        .disabled(session.exporting)
+    }
 
+    private var secondaryPane: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            segmentList
+            Text("輸出選項")
+                .font(FKFont.body(12, weight: .medium))
+                .foregroundStyle(FKColor.paperMuted)
+            outputOptions
+        }
+        .padding(.horizontal, 20)
+        .padding(.vertical, 12)
+    }
+
+    private var outputOptions: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            TextField("輸出名稱", text: $session.outputTitle)
+                .textFieldStyle(.roundedBorder)
+            HStack {
+                TextField(defaultOutputDirectory.path, text: $settings.trimOutputDirectory)
+                    .textFieldStyle(.roundedBorder)
+                AmberButton(title: "選擇…", prominent: false, action: chooseOutputFolder)
+                if settings.trimOutputDirectory.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false {
+                    GhostButton(title: "來源資料夾") {
+                        settings.trimOutputDirectory = ""
+                    }
+                }
+            }
+            favoritePathsRow
+            Text(outputLocationCaption)
+                .font(FKFont.body(11))
+                .foregroundStyle(FKColor.paperFaint)
+                .lineLimit(2)
+                .truncationMode(.middle)
+            if let favoriteNotice {
+                Text(favoriteNotice)
+                    .font(FKFont.body(11))
+                    .foregroundStyle(FKColor.amber)
+            }
             Toggle("精確對到影格（重新編碼，較慢）", isOn: $session.accurate)
                 .toggleStyle(.checkbox)
                 .foregroundStyle(FKColor.paper)
                 .disabled(session.exporting)
             Text(session.accurate
-                 ? "會重新編碼，起點和終點較準。多段會依序剪下再合成一個檔案。"
-                 : "直接裁切，速度快。起點可能對到附近的關鍵幀。多段會依序剪下再合成一個檔案。")
+                 ? "起點與終點會準確對到你設的位置，但輸出較慢。"
+                 : "直接裁切，速度快。起點可能對到附近的關鍵幀。")
                 .font(FKFont.body(11))
                 .foregroundStyle(FKColor.paperFaint)
+        }
+    }
 
+    private var favoritePathsRow: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 8) {
+                Text("最愛路徑")
+                    .font(FKFont.body(11))
+                    .foregroundStyle(FKColor.paperFaint)
+                Spacer(minLength: 0)
+                GhostButton(title: "加入目前路徑", compact: true, action: addCurrentOutputToFavorites)
+                    .disabled(canAddCurrentOutputFavorite == false || session.exporting)
+                GhostButton(title: "加入…", compact: true, action: addFavoriteFolder)
+                    .disabled(
+                        settings.folderFavorites.count >= AppSettings.folderFavoriteLimit
+                            || session.exporting
+                    )
+            }
+            if settings.folderFavorites.isEmpty {
+                Text("還沒有最愛。剪接與移動檔案共用同一組路徑。")
+                    .font(FKFont.body(11))
+                    .foregroundStyle(FKColor.paperFaint)
+            } else {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 6) {
+                        ForEach(settings.folderFavorites) { favorite in
+                            favoritePathChip(favorite)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private func favoritePathChip(_ favorite: FolderFavorite) -> some View {
+        let selected = isSelectedFavorite(favorite)
+        return HStack(spacing: 4) {
+            Button {
+                settings.trimOutputDirectory = favorite.path
+                favoriteNotice = nil
+            } label: {
+                Text(favorite.name)
+                    .font(FKFont.body(11, weight: .medium))
+                    .foregroundStyle(selected ? FKColor.graphite : FKColor.paper)
+                    .padding(.horizontal, 10)
+                    .frame(minHeight: 28)
+                    .background(selected ? FKColor.amber : FKColor.graphitePanel)
+                    .clipShape(Capsule())
+            }
+            .buttonStyle(.plain)
+            .help(favorite.path)
+            .disabled(session.exporting)
+
+            Button {
+                settings.removeFolderFavorite(favorite.id)
+                favoriteNotice = nil
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.system(size: 9, weight: .bold))
+                    .foregroundStyle(FKColor.paperMuted)
+                    .frame(width: 22, height: 22)
+                    .background(FKColor.graphitePanel)
+                    .clipShape(Circle())
+            }
+            .buttonStyle(.plain)
+            .help("移除最愛")
+            .disabled(session.exporting)
+        }
+    }
+
+    private var canAddCurrentOutputFavorite: Bool {
+        let path = resolvedOutputDirectory.standardizedFileURL.path
+        guard path.isEmpty == false else { return false }
+        guard settings.folderFavorites.count < AppSettings.folderFavoriteLimit else { return false }
+        return settings.folderFavorites.contains {
+            URL(fileURLWithPath: $0.path).standardizedFileURL.path == path
+        } == false
+    }
+
+    private func isSelectedFavorite(_ favorite: FolderFavorite) -> Bool {
+        let current = resolvedOutputDirectory.standardizedFileURL.path
+        return URL(fileURLWithPath: favorite.path).standardizedFileURL.path == current
+    }
+
+    private func addCurrentOutputToFavorites() {
+        favoriteNotice = settings.addFolderFavorite(resolvedOutputDirectory)
+    }
+
+    private func addFavoriteFolder() {
+        let panel = NSOpenPanel()
+        panel.title = "加入最愛路徑"
+        panel.prompt = "加入"
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.canCreateDirectories = true
+        panel.directoryURL = resolvedOutputDirectory
+        let apply: (NSApplication.ModalResponse) -> Void = { response in
+            guard response == .OK, let url = panel.url else { return }
+            DispatchQueue.main.async {
+                favoriteNotice = settings.addFolderFavorite(url)
+            }
+        }
+        if let window = NSApp.keyWindow {
+            panel.beginSheetModal(for: window, completionHandler: apply)
+        } else {
+            panel.begin(completionHandler: apply)
+        }
+    }
+
+    private var footer: some View {
+        VStack(alignment: .leading, spacing: 8) {
             if session.exporting {
                 ProgressView(value: session.progress)
                     .tint(FKColor.amber)
@@ -195,31 +389,27 @@ struct TrimSheet: View {
                     .foregroundStyle(FKColor.danger)
                     .lineLimit(3)
             }
-
-            HStack {
+            HStack(spacing: 10) {
+                if session.segments.count > 1 {
+                    GhostButton(title: "依序預覽") {
+                        session.playAllSelections(ffmpegPath: app.settings.ffmpegPath)
+                    }
+                    .disabled(session.exporting)
+                }
                 Spacer()
                 GhostButton(title: "取消") {
                     session.cancelExport()
                     dismiss()
                 }
-                AmberButton(title: session.exporting ? "剪接中…" : "輸出到媒體庫", enabled: canExport) {
+                AmberButton(title: session.exporting ? "剪接中…" : "輸出", enabled: canExport) {
                     Task { await export() }
                 }
             }
         }
-        .padding(20)
-        .frame(maxWidth: .infinity, alignment: .topLeading)
-        }
-        .background(FKColor.graphite)
-        .preferredColorScheme(.dark)
-        .task {
-            session.observePlayback()
-            await session.loadDuration(using: library)
-            await session.loadPlaybackMode()
-            session.scheduleScrub(at: session.start, label: "起點", ffmpegPath: app.settings.ffmpegPath)
-            await session.loadFilmstrip(ffmpegPath: app.settings.ffmpegPath)
-        }
-        .onDisappear { session.stop() }
+        .padding(.horizontal, 20)
+        .padding(.top, 10)
+        .padding(.bottom, 16)
+        .background(FKColor.graphiteElevated)
     }
 
     private var previewCaption: String {
@@ -233,52 +423,47 @@ struct TrimSheet: View {
     }
 
     private var segmentList: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            HStack {
-                Text("片段")
-                    .font(FKFont.body(12, weight: .medium))
-                    .foregroundStyle(FKColor.paperMuted)
-                Spacer()
-                GhostButton(title: "新增片段") {
-                    session.addSegment(ffmpegPath: app.settings.ffmpegPath)
-                }
-                .disabled(session.exporting)
-            }
-            ForEach(Array(session.segments.enumerated()), id: \.element.id) { index, segment in
-                HStack(spacing: 8) {
-                    Button {
-                        session.selectSegment(index)
-                        session.preview(at: segment.start, ffmpegPath: app.settings.ffmpegPath)
-                    } label: {
-                        HStack(spacing: 8) {
-                            Text("\(index + 1)")
-                                .font(FKFont.body(11, weight: .semibold))
-                                .foregroundStyle(index == session.selectedIndex ? FKColor.graphite : FKColor.paperMuted)
-                                .frame(width: 18, height: 18)
-                                .background(index == session.selectedIndex ? FKColor.amber : Color.white.opacity(0.12))
-                                .clipShape(RoundedRectangle(cornerRadius: 4, style: .continuous))
-                            Text("\(Self.clock(segment.start)) – \(Self.clock(segment.end))")
-                                .font(FKFont.body(12))
-                                .foregroundStyle(FKColor.paper)
-                            Text(Self.clock(segment.length))
-                                .font(FKFont.body(11))
-                                .foregroundStyle(FKColor.paperMuted)
-                            Spacer(minLength: 0)
+        HStack(spacing: 8) {
+            Text("片段")
+                .font(FKFont.body(12, weight: .medium))
+                .foregroundStyle(FKColor.paperMuted)
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 6) {
+                    ForEach(Array(session.segments.enumerated()), id: \.element.id) { index, segment in
+                        Button {
+                            session.selectSegment(index)
+                            session.preview(at: segment.start, ffmpegPath: app.settings.ffmpegPath)
+                        } label: {
+                            HStack(spacing: 6) {
+                                Text("\(index + 1)")
+                                    .font(FKFont.body(11, weight: .semibold))
+                                    .foregroundStyle(index == session.selectedIndex ? FKColor.graphite : FKColor.paperMuted)
+                                Text("\(Self.clock(segment.start))–\(Self.clock(segment.end))")
+                                    .font(FKFont.body(11))
+                                    .foregroundStyle(index == session.selectedIndex ? FKColor.graphite : FKColor.paper)
+                                    .monospacedDigit()
+                            }
+                            .padding(.horizontal, 10)
+                            .frame(minHeight: 28)
+                            .background(index == session.selectedIndex ? FKColor.amber : FKColor.graphitePanel)
+                            .clipShape(Capsule())
                         }
-                        .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .disabled(session.exporting)
-
-                    if session.segments.count > 1 {
-                        GhostButton(title: "刪除") {
-                            session.removeSegment(at: index, ffmpegPath: app.settings.ffmpegPath)
-                        }
+                        .buttonStyle(.plain)
                         .disabled(session.exporting)
+                        .contextMenu {
+                            if session.segments.count > 1 {
+                                Button("刪除這段", role: .destructive) {
+                                    session.removeSegment(at: index, ffmpegPath: app.settings.ffmpegPath)
+                                }
+                            }
+                        }
                     }
                 }
-                .padding(.vertical, 2)
             }
+            GhostButton(title: "加一段", compact: true) {
+                session.addSegment(ffmpegPath: app.settings.ffmpegPath)
+            }
+            .disabled(session.exporting)
         }
     }
 
@@ -377,64 +562,33 @@ struct TrimSheet: View {
     }
 }
 
-private struct TrimScrubControls: View {
-    var playhead: Double
-    var nearestMark: Double?
+private struct TrimTransportBar: View {
+    var isPlaying: Bool
     var onNudge: (Double) -> Void
-    var onJumpNearest: () -> Void
-    var onApplyStart: () -> Void
-    var onApplyEnd: () -> Void
+    var onPlay: () -> Void
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            HStack(spacing: 8) {
-                Text("位置 \(TrimSession.clockLabel(playhead))")
-                    .font(FKFont.body(12, weight: .medium))
-                    .foregroundStyle(FKColor.paper)
-                    .monospacedDigit()
-                    .frame(minWidth: 88, alignment: .leading)
-
-                HStack(spacing: 4) {
-                    nudgeButton("−5s", -5)
-                    nudgeButton("−1s", -1)
-                    nudgeButton("−0.1", -0.1)
-                    nudgeButton("+0.1", 0.1)
-                    nudgeButton("+1s", 1)
-                    nudgeButton("+5s", 5)
-                }
-
-                Spacer(minLength: 8)
-
-                if let nearestMark {
-                    GhostButton(title: "跳到最近格 \(TrimSession.clockLabel(nearestMark))") {
-                        onJumpNearest()
-                    }
-                }
+        HStack(spacing: 6) {
+            Spacer(minLength: 0)
+            nudgeButton("−30", -30)
+            nudgeButton("−10", -10)
+            nudgeButton("−1", -1)
+            nudgeButton("−0.1", -0.1)
+            Button(action: onPlay) {
+                Image(systemName: isPlaying ? "pause.fill" : "play.fill")
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundStyle(FKColor.graphite)
+                    .frame(width: 44, height: FKTouch.minTarget)
+                    .background(FKColor.amber)
+                    .clipShape(Circle())
             }
-
-            HStack(spacing: 8) {
-                Text("大幅跳轉")
-                    .font(FKFont.body(11))
-                    .foregroundStyle(FKColor.paperFaint)
-                    .frame(minWidth: 88, alignment: .leading)
-                HStack(spacing: 4) {
-                    nudgeButton("−30s", -30)
-                    nudgeButton("−10s", -10)
-                    nudgeButton("+10s", 10)
-                    nudgeButton("+30s", 30)
-                }
-                Spacer(minLength: 0)
-            }
-
-            HStack(spacing: 8) {
-                Text("套用到白色軸")
-                    .font(FKFont.body(11))
-                    .foregroundStyle(FKColor.paperFaint)
-                AmberButton(title: "設為起點 \(TrimSession.clockLabel(playhead))", prominent: false, action: onApplyStart)
-                AmberButton(title: "設為終點 \(TrimSession.clockLabel(playhead))", prominent: false, action: onApplyEnd)
-                Spacer(minLength: 0)
-            }
-            .frame(minHeight: FKTouch.minTarget)
+            .buttonStyle(.plain)
+            .help(isPlaying ? "暫停" : "播放目前片段")
+            nudgeButton("+0.1", 0.1)
+            nudgeButton("+1", 1)
+            nudgeButton("+10", 10)
+            nudgeButton("+30", 30)
+            Spacer(minLength: 0)
         }
     }
 
@@ -443,14 +597,15 @@ private struct TrimScrubControls: View {
             onNudge(delta)
         } label: {
             Text(title)
-                .font(FKFont.body(11, weight: .medium))
+                .font(FKFont.body(12, weight: .medium))
                 .foregroundStyle(FKColor.paper)
-                .padding(.horizontal, 8)
+                .frame(minWidth: 40)
+                .padding(.horizontal, 6)
                 .frame(minHeight: FKTouch.minTarget)
                 .background(FKColor.graphitePanel)
-                .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
                 .overlay(
-                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
                         .stroke(FKColor.line, lineWidth: 1)
                 )
         }
@@ -465,37 +620,62 @@ private struct TrimFilmstrip: View {
     var frames: [TrimFilmstripFrame]
     var playhead: Double
     var isLoading: Bool
-    var title: String = "時間軸"
     var onSeek: (Double) -> Void
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            HStack {
-                Text(title)
-                    .font(FKFont.body(12, weight: .medium))
-                    .foregroundStyle(FKColor.paperMuted)
-                Spacer()
-                if isLoading {
-                    Text("載入預覽中…")
-                        .font(FKFont.body(11))
-                        .foregroundStyle(FKColor.paperFaint)
-                }
-            }
+        Group {
             if frames.isEmpty && !isLoading {
                 Text("影片時長不足，或預覽尚未就緒。")
                     .font(FKFont.body(11))
                     .foregroundStyle(FKColor.paperFaint)
+                    .frame(maxWidth: .infinity, alignment: .leading)
             } else {
-                ScrollView(.horizontal, showsIndicators: true) {
-                    LazyHStack(spacing: 8) {
-                        ForEach(frames) { frame in
-                            filmstripCell(frame)
+                ZStack(alignment: .topTrailing) {
+                    // Keep the strip scrolled to the frame nearest the progress playhead.
+                    ScrollViewReader { proxy in
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            LazyHStack(spacing: 6) {
+                                ForEach(frames) { frame in
+                                    filmstripCell(frame)
+                                        .id(frame.id)
+                                }
+                            }
+                            .padding(.vertical, 2)
+                        }
+                        .frame(height: 72)
+                        .onAppear { scrollToPlayhead(proxy: proxy, animated: false) }
+                        .onChange(of: playhead) { _ in
+                            scrollToPlayhead(proxy: proxy, animated: true)
+                        }
+                        .onChange(of: frames.count) { _ in
+                            scrollToPlayhead(proxy: proxy, animated: false)
                         }
                     }
-                    .padding(.vertical, 2)
+                    if isLoading {
+                        Text("載入中…")
+                            .font(FKFont.body(10))
+                            .foregroundStyle(FKColor.paperFaint)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(Color.black.opacity(0.45))
+                            .clipShape(RoundedRectangle(cornerRadius: 4, style: .continuous))
+                            .padding(4)
+                            .allowsHitTesting(false)
+                    }
                 }
-                .frame(height: 78)
             }
+        }
+    }
+
+    private func scrollToPlayhead(proxy: ScrollViewProxy, animated: Bool) {
+        guard let mark = frames.min(by: { abs($0.seconds - playhead) < abs($1.seconds - playhead) })
+        else { return }
+        if animated {
+            withAnimation(.easeOut(duration: 0.18)) {
+                proxy.scrollTo(mark.id, anchor: .center)
+            }
+        } else {
+            proxy.scrollTo(mark.id, anchor: .center)
         }
     }
 
@@ -550,120 +730,53 @@ struct TrimFilmstripFrame: Identifiable, Equatable {
     var image: NSImage?
 }
 
-private struct TrimRangeBar: View {
-    var duration: Double
-    var segments: [(Double, Double)]
-    var selectedIndex: Int
+/// Player-style scrubber: drag to move the playhead. The amber band is the current
+/// segment only — start / end are set with the buttons above, not by dragging handles.
+private struct TrimProgressBar: View {
     var playhead: Double
-    var onSelect: (Int) -> Void
-    var onStart: (Double) -> Void
-    var onEnd: (Double) -> Void
+    var duration: Double
+    var selection: (Double, Double)
     var onSeek: (Double) -> Void
-
-    @State private var drag: DragEdge?
-    @State private var dragOrigin: Double = 0
-
-    private enum DragEdge { case start, end }
 
     var body: some View {
         GeometryReader { geo in
             let width = max(geo.size.width, 1)
-            let inset = FKTouch.handleWidth / 2
-            let track = max(width - inset * 2, 1)
             let span = max(duration, 0.2)
-            let playX = inset + track * CGFloat(min(max(playhead, 0), span) / span)
-            let selected = segments.indices.contains(selectedIndex) ? segments[selectedIndex] : nil
-            let startX = selected.map { inset + track * CGFloat(min(max($0.0, 0), span) / span) } ?? inset
-            let endX = selected.map { inset + track * CGFloat(min(max($0.1, 0), span) / span) } ?? inset
-
+            let fraction = min(max(playhead / span, 0), 1)
+            let startFraction = min(max(selection.0 / span, 0), 1)
+            let endFraction = min(max(selection.1 / span, 0), 1)
             ZStack(alignment: .leading) {
-                Color.clear
-                    .contentShape(Rectangle())
-                    .gesture(
-                        DragGesture(minimumDistance: 0)
-                            .onEnded { value in
-                                let x = min(max(value.location.x - inset, 0), track)
-                                let seconds = span * Double(x / track)
-                                if let hit = hitSegment(at: seconds) {
-                                    onSelect(hit)
-                                }
-                                onSeek(seconds)
-                            }
-                    )
                 Capsule()
-                    .fill(Color.white.opacity(0.16))
-                    .frame(height: 12)
-                    .padding(.horizontal, inset)
-                    .allowsHitTesting(false)
-
-                ForEach(Array(segments.enumerated()), id: \.offset) { index, segment in
-                    let sX = inset + track * CGFloat(min(max(segment.0, 0), span) / span)
-                    let eX = inset + track * CGFloat(min(max(segment.1, 0), span) / span)
-                    Capsule()
-                        .fill(index == selectedIndex ? FKColor.amber : FKColor.amber.opacity(0.35))
-                        .frame(width: max(eX - sX, 4), height: 12)
-                        .offset(x: sX)
-                        .allowsHitTesting(false)
-                }
-
-                Rectangle()
-                    .fill(Color.white.opacity(0.9))
-                    .frame(width: 2, height: 24)
-                    .offset(x: playX - 1)
-                    .allowsHitTesting(false)
-
-                if selected != nil {
-                    handle
-                        .position(x: startX, y: geo.size.height / 2)
-                        .highPriorityGesture(dragGesture(.start, track: track, span: span))
-                    handle
-                        .position(x: endX, y: geo.size.height / 2)
-                        .highPriorityGesture(dragGesture(.end, track: track, span: span))
-                }
+                    .fill(Color.white.opacity(0.22))
+                    .frame(height: 4)
+                Capsule()
+                    .fill(FKColor.amber.opacity(0.45))
+                    .frame(
+                        width: max(4, width * CGFloat(endFraction - startFraction)),
+                        height: 4
+                    )
+                    .offset(x: width * CGFloat(startFraction))
+                Capsule()
+                    .fill(Color.white)
+                    .frame(width: max(4, width * CGFloat(fraction)), height: 4)
+                Circle()
+                    .fill(Color.white)
+                    .frame(width: 18, height: 18)
+                    .offset(x: min(max(0, width * CGFloat(fraction) - 9), width - 18))
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
-        }
-        .frame(height: FKTouch.rangeBarHeight)
-    }
-
-    private var handle: some View {
-        RoundedRectangle(cornerRadius: 4, style: .continuous)
-            .fill(FKColor.amber)
-            .frame(width: FKTouch.handleWidth, height: FKTouch.handleHeight)
-            .overlay(
-                RoundedRectangle(cornerRadius: 4, style: .continuous)
-                    .stroke(Color.white.opacity(0.85), lineWidth: 1)
-            )
             .contentShape(Rectangle())
-    }
-
-    private func hitSegment(at seconds: Double) -> Int? {
-        for (index, segment) in segments.enumerated().reversed() {
-            if seconds >= segment.0 && seconds <= segment.1 {
-                return index
-            }
+            .gesture(
+                DragGesture(minimumDistance: 0, coordinateSpace: .local)
+                    .onChanged { sample in
+                        let x = min(max(0, sample.location.x), width)
+                        onSeek(span * Double(x / width))
+                    }
+            )
+            .accessibilityLabel("進度")
+            .accessibilityValue(TrimSession.clockLabel(playhead))
         }
-        return nil
-    }
-
-    private func dragGesture(_ edge: DragEdge, track: CGFloat, span: Double) -> some Gesture {
-        DragGesture(minimumDistance: 0)
-            .onChanged { value in
-                if drag != edge {
-                    drag = edge
-                    guard segments.indices.contains(selectedIndex) else { return }
-                    dragOrigin = edge == .start ? segments[selectedIndex].0 : segments[selectedIndex].1
-                }
-                let next = dragOrigin + Double(value.translation.width / track) * span
-                if edge == .start {
-                    onStart(next)
-                } else {
-                    onEnd(next)
-                }
-            }
-            .onEnded { _ in
-                drag = nil
-            }
+        .frame(height: 36)
     }
 }
 
@@ -978,6 +1091,17 @@ final class TrimSession: ObservableObject {
         let segment = segments[selectedIndex]
         guard segment.length >= 0.1 else { return }
         startPreview(segments: [segment], ffmpegPath: ffmpegPath)
+    }
+
+    /// Stops an in-progress selection preview and parks the still on the current playhead.
+    func stopPreviewPlayback() {
+        let seconds = playhead
+        cancelPreviewPlayback()
+        player.pause()
+        if nativePlayback {
+            seek(to: seconds)
+        }
+        scrubCaption = "位置 \(Self.clock(seconds))"
     }
 
     func playAllSelections(ffmpegPath: String) {

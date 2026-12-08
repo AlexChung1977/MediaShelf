@@ -3,6 +3,7 @@ import SwiftUI
 import MediaShelfCore
 #if os(macOS)
 import AppKit
+import FramekeepKit
 #endif
 
 enum LibraryKindFilter: String, CaseIterable, Identifiable {
@@ -56,7 +57,7 @@ final class AppModel: ObservableObject {
     @Published var categoryPendingDeletion: FavoriteCategory?
     @Published var browserPath: String = ""
     @Published var browserEntries: [DirectoryEntry] = []
-    @Published var kindFilter: LibraryKindFilter = .all
+    @Published var kindFilter: LibraryKindFilter = .video
     @Published var selectedAsset: MediaAsset?
     @Published var isSelecting = false
     @Published var selectedAssetIDs: Set<UUID> = []
@@ -116,6 +117,21 @@ final class AppModel: ObservableObject {
                 done.signal()
             }
             _ = done.wait(timeout: .now() + 2)
+        }
+        NotificationCenter.default.addObserver(
+            forName: .framekeepTrimDidSave,
+            object: nil,
+            queue: .main
+        ) { [weak self] note in
+            let url = note.object as? URL
+            Task { @MainActor in
+                guard let self else { return }
+                if let url {
+                    await self.playTrimmedFile(url)
+                } else {
+                    await self.reloadBrowser(importNewMedia: true)
+                }
+            }
         }
         #endif
     }
@@ -202,6 +218,35 @@ final class AppModel: ObservableObject {
         let batch = pendingOpenURLs
         pendingOpenURLs.removeAll()
         Task { await openFiles(batch) }
+    }
+
+    /// After Framekeep trim finishes: index the saved file and open it in the player.
+    /// Keeps the library session (does not switch into Finder-only player mode).
+    func playTrimmedFile(_ url: URL) async {
+        playback.stop()
+        statusMessage = "正在開啟剪接結果…"
+        do {
+            let asset = try await library.adoptFile(at: url)
+            showingFavorites = false
+            selectedSourceId = asset.sourceId
+            let parent = (asset.relativePath as NSString).deletingLastPathComponent
+            browserPath = parent == "." ? "" : parent
+            if let required = kindFilter.mediaKind, asset.kind != required {
+                kindFilter = asset.kind == .video ? .video : .all
+            }
+            presentPlayer(asset)
+            statusMessage = "剪接完成 · \(asset.displayName)"
+            await refresh()
+            await reloadBrowser(importNewMedia: true)
+            // Reload can race the player window; put the new clip back on screen.
+            presentPlayer(asset)
+            #if os(macOS)
+            PlayerWindowBridge.bringToFront()
+            #endif
+        } catch {
+            statusMessage = error.localizedDescription
+            await reloadBrowser(importNewMedia: true)
+        }
     }
 
     func openFiles(_ urls: [URL]) async {
@@ -1106,9 +1151,12 @@ final class AppModel: ObservableObject {
         HangRecorder.shared.note("fullscreen toggle (player fullscreen=\(playerWindowFullScreen))")
         lastPlayerFullScreenToggle = Date()
         DispatchQueue.main.async {
-            let window = Self.playerNSWindow() ?? NSApp.keyWindow
-            guard let window else { return }
+            guard let window = Self.playerNSWindow() else {
+                HangRecorder.shared.note("fullscreen toggle: no player window")
+                return
+            }
             if window.styleMask.contains(.fullScreen) {
+                // Entered through the title bar's green button: leave that native Space.
                 self.madeWindowFullScreen = false
                 self.playerWindowFullScreen = false
                 window.toggleFullScreen(nil)
@@ -1117,6 +1165,7 @@ final class AppModel: ObservableObject {
                 self.playerWindowFullScreen = false
                 PlayerWindowBridge.exitFillScreen(window)
             } else {
+                // Borderless fill-screen, not a native full-screen Space: steadier on this Mac.
                 self.madeWindowFullScreen = true
                 self.playerWindowFullScreen = true
                 PlayerWindowBridge.enterFillScreen(window)
@@ -1139,8 +1188,7 @@ final class AppModel: ObservableObject {
             PlayerWindowBridge.open()
         }
         DispatchQueue.main.async {
-            let window = Self.playerNSWindow() ?? NSApp.keyWindow
-            guard let window,
+            guard let window = Self.playerNSWindow(),
                   window.styleMask.contains(.fullScreen) == false,
                   PlayerWindowBridge.isFillScreen(window) == false
             else { return }
@@ -1164,11 +1212,17 @@ final class AppModel: ObservableObject {
     }
 
     #if os(macOS)
+    /// The player window, found by identifier only. Matching "any visible window that isn't the
+    /// library" can pick up panels or helper windows and toggle the wrong one.
     private static func playerNSWindow() -> NSWindow? {
-        NSApp.windows.first {
-            ($0.identifier?.rawValue.contains("player") == true)
-                || ($0.title != "MediaShelf" && $0.isVisible)
-        }
+        NSApp.windows.first { Self.isPlayerNSWindow($0) }
+    }
+
+    /// Called by the player window's enter/exit full-screen notifications, so the in-player
+    /// button stays in step with the title bar button.
+    func playerWindowFullScreenDidChange(_ isFullScreen: Bool) {
+        playerWindowFullScreen = isFullScreen
+        if isFullScreen == false { madeWindowFullScreen = false }
     }
     #endif
 

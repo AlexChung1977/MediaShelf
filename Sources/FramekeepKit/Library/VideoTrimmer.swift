@@ -51,7 +51,7 @@ enum VideoTrimmer {
                 audioOnly: audioOnly,
                 accurate: request.accurate,
                 ext: ext,
-                // Keep fast keyframe seek for the single-range path.
+                // Single-range: fast keyframe seek before opening the file.
                 seekAfterInput: false,
                 onStart: onStart,
                 onProgress: onProgress
@@ -66,8 +66,8 @@ enum VideoTrimmer {
         }
 
         var completed: TimeInterval = 0
-        // Multi-segment stream-copy needs seek-after-input so each part's
-        // duration is accurate enough for concat.
+        // Restore the previous multi-segment recipe: seek after -i and cut by -t length.
+        // A later change to absolute -to broke stream-copy concat (merged file looked far too short).
         let seekAfterInput = !request.accurate
         for (index, segment) in segments.enumerated() {
             let part = FileManager.default.temporaryDirectory
@@ -256,7 +256,7 @@ enum VideoTrimmer {
             seekAfterInput: seekAfterInput,
             onStart: onStart
         ) { seconds in
-            onProgress(min(0.99, seconds / length))
+            onProgress(min(0.99, seconds / max(length, 0.1)))
         }
         guard FileManager.default.fileExists(atPath: dest.path) else {
             throw TrimFailure("剪接失敗。")

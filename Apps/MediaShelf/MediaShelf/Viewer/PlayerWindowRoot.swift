@@ -123,27 +123,30 @@ private struct PlayerWindowChrome: NSViewRepresentable {
         var model: AppModel
         private var closingFromModel = false
         private weak var observedWindow: NSWindow?
-        private var closeObserver: NSObjectProtocol?
+        private var observers: [NSObjectProtocol] = []
 
         init(model: AppModel) {
             self.model = model
         }
 
         deinit {
-            if let closeObserver {
-                NotificationCenter.default.removeObserver(closeObserver)
+            for observer in observers {
+                NotificationCenter.default.removeObserver(observer)
             }
         }
 
-        /// Watches for the user closing the window without taking over SwiftUI's own delegate.
+        /// Watches for the user closing the window, and for full screen starting or ending
+        /// (from the title bar button or the in-player one), without taking over SwiftUI's delegate.
         func observe(_ window: NSWindow) {
             guard observedWindow !== window else { return }
-            if let closeObserver {
-                NotificationCenter.default.removeObserver(closeObserver)
+            for observer in observers {
+                NotificationCenter.default.removeObserver(observer)
             }
+            observers = []
             observedWindow = window
             closingFromModel = false
-            closeObserver = NotificationCenter.default.addObserver(
+            let center = NotificationCenter.default
+            observers.append(center.addObserver(
                 forName: NSWindow.willCloseNotification,
                 object: window,
                 queue: .main
@@ -153,7 +156,24 @@ private struct PlayerWindowChrome: NSViewRepresentable {
                     self.closingFromModel = true
                     self.model.closeViewer()
                 }
-            }
+            })
+            observers.append(center.addObserver(
+                forName: NSWindow.didEnterFullScreenNotification,
+                object: window,
+                queue: .main
+            ) { [weak self] _ in
+                MainActor.assumeIsolated { self?.model.playerWindowFullScreenDidChange(true) }
+            })
+            observers.append(center.addObserver(
+                forName: NSWindow.didExitFullScreenNotification,
+                object: window,
+                queue: .main
+            ) { [weak self] _ in
+                MainActor.assumeIsolated { self?.model.playerWindowFullScreenDidChange(false) }
+            })
+            // The window may already be full screen when this observer is attached.
+            let isFullScreen = window.styleMask.contains(.fullScreen)
+            MainActor.assumeIsolated { model.playerWindowFullScreenDidChange(isFullScreen) }
         }
     }
 }

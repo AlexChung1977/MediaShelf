@@ -195,9 +195,6 @@ struct MediaShelfApp: App {
             .background(WindowAccessor())
             .background(SceneWindowRouter())
             .task { await runLaunchSetup() }
-            .onReceive(NotificationCenter.default.publisher(for: .framekeepTrimDidSave)) { _ in
-                Task { await model.reloadBrowser(importNewMedia: true) }
-            }
     }
 
     private var playerRoot: some View {
